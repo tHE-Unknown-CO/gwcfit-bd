@@ -213,3 +213,41 @@ def test_register_device_preserves_profile_and_removes_other_account_owner():
     register_push_device(PushDevice(token=token), DB(), current)
     assert previous.profile == {"push_tokens": [], "name": "old"}
     assert current.profile == {"push_tokens": [token], "name": "current"}
+
+
+def test_mark_all_read_and_clear_all_update_notifications():
+    from app.api.v1.notifications import clear_all_notifications, mark_all_notifications_read
+    from app.api.v1.member import clear_all_member_notifications, mark_all_member_notifications_read
+    user = SimpleNamespace(id=uuid4(), gym_id=None, role="trainer")
+    item = SimpleNamespace(
+        id=uuid4(), user_id=user.id, gym_id=None, title="Alert", body="Body",
+        channel="in_app", read_at=None, is_active=True, created_at=datetime.now(UTC),
+        gym_name=None, payload={"push_pending": True}, updated_by=None,
+    )
+    class DB:
+        def scalars(self, statement): return Result([item])
+        def commit(self): pass
+    result = mark_all_notifications_read(DB(), user)
+    assert result[0].status == "read"
+    assert item.read_at is not None
+    assert item.payload["push_pending"] is False
+
+    cleared = clear_all_notifications(DB(), user)
+    assert cleared == {"status": "cleared", "cleared_count": 1}
+    assert item.is_active is False
+
+    member_item = SimpleNamespace(
+        id=uuid4(), user_id=user.id, gym_id=None, title="Payment Confirmed", body="Paid",
+        channel="in_app", read_at=None, is_active=True, created_at=datetime.now(UTC),
+        payload={"type": "payment", "push_pending": True}, updated_by=None,
+    )
+    class MemberDB:
+        def scalars(self, statement): return Result([member_item])
+        def commit(self): pass
+    member_read = mark_all_member_notifications_read(MemberDB(), user)
+    assert member_read[0].status == "read"
+    assert member_item.read_at is not None
+
+    member_cleared = clear_all_member_notifications(MemberDB(), user)
+    assert member_cleared == {"status": "cleared", "cleared_count": 1}
+    assert member_item.is_active is False

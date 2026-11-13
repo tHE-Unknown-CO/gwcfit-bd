@@ -10,10 +10,12 @@ from app.models.audit import AuditLog
 from app.models.enums import GymStatus, InvitationStatus, RoleName
 from app.models.gym import Gym
 from app.models.invitation import Invitation
+from app.models.plans import MembershipPlan
 from app.models.user import User
 from app.schemas.invitation import (
     InvitationCreateRequest,
     InvitationCreated,
+    InvitationPlanItem,
     InvitationRead,
     InvitationValidation,
 )
@@ -189,12 +191,37 @@ def get_valid_invitation(db: Session, token: str, *, lock: bool = False) -> Invi
 
 def validate_invitation(db: Session, token: str) -> InvitationValidation:
     invitation = get_valid_invitation(db, token)
+    plans: list[InvitationPlanItem] = []
+    if invitation.role == RoleName.MEMBER.value and invitation.gym_id is not None:
+        plan_models = db.scalars(
+            select(MembershipPlan)
+            .where(
+                MembershipPlan.gym_id == invitation.gym_id,
+                MembershipPlan.is_active.is_(True),
+            )
+            .order_by(MembershipPlan.price_cents.asc())
+        ).all()
+        plans = [
+            InvitationPlanItem(
+                id=plan.id,
+                name=plan.name,
+                description=plan.description,
+                price_cents=plan.price_cents,
+                currency=plan.currency,
+                duration_days=plan.duration_days,
+            )
+            for plan in plan_models
+        ]
     return InvitationValidation(
         role=RoleName(invitation.role),
         gym_id=invitation.gym_id,
         gym_name=invitation.gym.name if invitation.gym else None,
         email=invitation.email,
+        phone=getattr(invitation, "phone", None),
+        invited_name=getattr(invitation, "invited_name", None),
+        invitation_type=getattr(invitation, "invitation_type", "standard") or "standard",
         expires_at=invitation.expires_at,
+        plans=plans,
     )
 
 

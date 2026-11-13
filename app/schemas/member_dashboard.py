@@ -59,6 +59,7 @@ class MemberAvailablePlan(BaseModel):
     plan_uuid: UUID
     name: str
     description: str | None = None
+    daily_visit_limit: int = 4
     duration_days: int
     price_cents: int
     currency: str
@@ -73,6 +74,8 @@ class MemberMembershipRead(BaseModel):
     gym_name: str | None = None
     membership_plan_uuid: UUID | None = None
     membership_plan_name: str | None = None
+    plan_description: str | None = None
+    plan_daily_visit_limit: int | None = None
     plan_price_cents: int
     plan_currency: str
     plan_duration_days: int | None = None
@@ -177,6 +180,7 @@ class MemberMealPlanRead(BaseModel):
     trainer_uuid: UUID | None = None
     trainer_name: str | None = None
     calories_per_day: int
+    category: str | None = None
     starts_at: date | None = None
     ends_at: date | None = None
     today_meal_plan: JsonDict | None = None
@@ -184,6 +188,17 @@ class MemberMealPlanRead(BaseModel):
     water_target_ml: int | None = None
     trainer_notes: str | None = None
     completion_status: str
+
+
+class MemberMealPlanCreate(BaseModel):
+    title: str = Field(min_length=2, max_length=180)
+    calories_per_day: int = Field(gt=0, le=100000)
+    meals: list[JsonDict] = Field(default_factory=list, max_length=30)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def trim_title(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
 
 
 class MemberMealComplete(BaseModel):
@@ -212,14 +227,21 @@ class MemberProgressLogRead(MemberProgressLogCreate):
 class MemberTrainerRead(BaseModel):
     trainer_uuid: UUID
     trainer_name: str
+    role: str | None = None
+    qualifications: list[str] = Field(default_factory=list)
     trainer_photo: str | None = None
     email: str | None = None
     phone: str | None = None
-    specialization: list[str]
-    schedule: list[JsonDict]
-    assigned_workout_plans: list[str]
-    assigned_meal_plans: list[str]
+    specialization: list[str] = Field(default_factory=list)
+    schedule: list[JsonDict] = Field(default_factory=list)
+    assigned_workout_plans: list[str] = Field(default_factory=list)
+    assigned_meal_plans: list[str] = Field(default_factory=list)
     trainer_notes: str | None = None
+    average_rating: float = 0.0
+    total_reviews: int = 0
+    active_clients: int = 0
+    availability_status: str | None = None
+    next_available_slot: str | None = None
 
 
 class MemberClassRead(BaseModel):
@@ -290,6 +312,60 @@ class MemberRewardRead(BaseModel):
     privacy_safe_rank: int | None = None
 
 
+class MemberBadgeRead(BaseModel):
+    id: str
+    title: str
+    category: str
+    is_locked: bool
+    theme_color: str
+    icon_name: str
+    description: str
+
+
+class MemberChallengeRead(BaseModel):
+    id: str
+    title: str
+    badge_tag: str
+    description: str
+    progress_label: str
+    current_progress: int
+    total_progress: int
+    unit: str
+    reward_points: int
+    icon_name: str
+    theme_color: str
+
+
+class MemberPerkRead(BaseModel):
+    id: str
+    title: str
+    description: str
+    cost_pts: int
+    is_available: bool
+
+
+class MemberGamificationSummary(BaseModel):
+    points: int
+    streak_days: int
+    pass_status: str
+    unlocked_count: int
+    total_badges_count: int
+    badges: list[MemberBadgeRead]
+    challenges: list[MemberChallengeRead]
+    perks: list[MemberPerkRead]
+
+
+class RedeemPerkRequest(BaseModel):
+    perk_id: str
+
+
+class RedeemPerkResponse(BaseModel):
+    success: bool
+    message: str
+    remaining_points: int
+    redemption_id: str
+
+
 class SupportTicketCreate(BaseModel):
     category: str = Field(default="support", max_length=80)
     subject: str = Field(min_length=2, max_length=180)
@@ -352,8 +428,8 @@ class MemberActivityDay(BaseModel):
     calories_logged: int = 0
     calories_estimated: int = 0
     calories_source: str = "none"
-    calorie_estimate_weight_kg: float = 70
-    calorie_estimate_uses_default_weight: bool = True
+    calorie_estimate_weight_kg: float | None = None
+    calorie_estimate_uses_default_weight: bool = False
     calories_target: int
     calories_remaining: int
     completion_percentage: float

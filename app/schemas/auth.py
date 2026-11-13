@@ -1,3 +1,4 @@
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
@@ -38,6 +39,9 @@ class AuthenticatedUser(BaseModel):
     full_name: str
     role: RoleName
     permissions: list[PermissionCode]
+    phone: str | None = None
+    is_email_verified: bool = False
+    profile: dict = Field(default_factory=dict)
 
 
 class AuthResponse(BaseModel):
@@ -76,9 +80,11 @@ class GymUserRegistrationRequest(BaseModel):
     gym_name: str | None = Field(default=None, min_length=2, max_length=180)
     full_name: str = Field(min_length=2, max_length=180)
     email: EmailStr
+    phone: str | None = Field(default=None, max_length=40)
     password: str = Field(min_length=8, max_length=72)
     role: RoleName | None = None
     invitation_token: str = Field(min_length=20, max_length=500)
+    membership_plan_id: UUID | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -90,6 +96,7 @@ class GymUserRegistrationRequest(BaseModel):
                 "gymName": "gym_name",
                 "fullName": "full_name",
                 "invitationToken": "invitation_token",
+                "membershipPlanId": "membership_plan_id",
             },
         )
 
@@ -159,3 +166,31 @@ class ChangePasswordRequest(BaseModel):
 
 class VerifyEmailRequest(BaseModel):
     token: str
+
+
+class UpdateProfileRequest(BaseModel):
+    full_name: str | None = Field(default=None, min_length=2, max_length=180)
+    avatar_url: str | None = Field(default=None, max_length=700_000)
+    email: EmailStr | None = None
+    phone: str | None = Field(default=None, max_length=40)
+
+
+class ConfirmContactVerificationRequest(BaseModel):
+    contact_type: str = Field(pattern="^(email|phone)$")
+    otp_code: str = Field(min_length=4, max_length=10)
+
+
+class StepUpVerifyRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=72)
+
+
+class SecurityEventRead(BaseModel):
+    id: UUID
+    action: str
+    created_at: datetime
+    ip_address: str | None = None
+    user_agent: str | None = None
+    device_name: str | None = None
+    is_current: bool = False
+    status: str = "success"
+

@@ -25,8 +25,6 @@ class TrainerFeedbackUpsert(BaseModel):
             raise ValueError("Choose a supported feedback option.")
         if self.feedback_option == "Other" and not (self.feedback_text or "").strip():
             raise ValueError("Custom feedback is required when Other is selected.")
-        if self.feedback_option != "Other" and self.feedback_text:
-            raise ValueError("Custom feedback is only allowed with Other.")
         return self
 
 
@@ -37,6 +35,8 @@ class MemberTrainerFeedbackRead(BaseModel):
     rating: int
     feedback_option: str | None = None
     feedback_text: str | None = None
+    owner_reply: str | None = None
+    replied_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 

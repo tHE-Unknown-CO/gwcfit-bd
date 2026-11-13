@@ -1,12 +1,13 @@
 from app.models.audit import AuditLog
 from app.models.base import Base
 from app.models.billing import Invoice, Payment, Subscription
+from app.models.existing_member_claim import ExistingMemberClaim
 from app.models.gym import Gym
 from app.models.gym_inquiry import GymInquiry
 from app.models.invitation import Invitation
 from app.models.login_event import LoginEvent
 from app.models.member import Member
-from app.models.notification import Notification
+from app.models.notification import Notification, NotificationDelivery, NotificationEvent, NotificationPreference
 from app.models.platform_plan import PlatformPlan
 from app.models.plans import DietPlan, MembershipPlan, WorkoutPlan
 from app.models.trainer import Trainer
@@ -20,6 +21,7 @@ __all__ = [
     "AuditLog",
     "Base",
     "DietPlan",
+    "ExistingMemberClaim",
     "Gym",
     "GymInquiry",
     "Invitation",
@@ -28,6 +30,9 @@ __all__ = [
     "Member",
     "MembershipPlan",
     "Notification",
+    "NotificationDelivery",
+    "NotificationEvent",
+    "NotificationPreference",
     "Payment",
     "PlatformPlan",
     "Permission",

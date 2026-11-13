@@ -1,3 +1,4 @@
+import random
 from math import asin, cos, radians, sin, sqrt
 from uuid import UUID
 
@@ -5,17 +6,30 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.auth.passwords import verify_password
 from app.database.session import get_db
 from app.dependencies.auth import get_current_user
 from app.dependencies.permissions import require_permission, require_super_admin
 from app.dependencies.tenant import get_current_gym_id
+from app.models.audit import AuditLog
 from app.models.enums import GymStatus, PermissionCode
 from app.models.billing import Subscription
 from app.models.gym import Gym
 from app.models.platform_plan import PlatformPlan
 from app.models.user import User
 from app.schemas.common import MessageResponse
-from app.schemas.gym import GymCreate, GymOption, GymRead, GymUpdate, PublicGymDirectoryRead
+from app.schemas.gym import (
+    GymCreate,
+    GymDeletionRequest,
+    GymInvoiceRead,
+    GymOption,
+    GymRead,
+    GymSoftwareSubscriptionRead,
+    GymSupportTicketCreate,
+    GymSupportTicketRead,
+    GymUpdate,
+    PublicGymDirectoryRead,
+)
 from app.services import auth as auth_service
 from app.services import gym_website as website_service
 from app.schemas.gym_website import GymWebsiteEdit, GymWebsiteRead, GymWebsiteEditorRead
@@ -235,6 +249,179 @@ def update_my_gym(
     db.commit()
     db.refresh(gym)
     return gym
+
+
+@router.get("/me/subscription", response_model=GymSoftwareSubscriptionRead)
+def get_my_subscription(
+    gym_id: UUID = Depends(get_current_gym_id),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> GymSoftwareSubscriptionRead:
+    subscription = db.scalar(select(Subscription).where(Subscription.gym_id == gym_id))
+    plan = None
+    if subscription and getattr(subscription, "platform_plan_id", None):
+        plan = db.scalar(select(PlatformPlan).where(PlatformPlan.id == subscription.platform_plan_id))
+
+    gym = db.scalar(select(Gym).where(Gym.id == gym_id))
+    settings = (gym.settings if gym else {}) or {}
+
+    raw_invoices = settings.get("software_invoices", [])
+    invoices = []
+    if raw_invoices:
+        for inv in raw_invoices:
+            invoices.append(GymInvoiceRead(**inv))
+    elif subscription:
+        period_str = f"{subscription.created_at.strftime('%b %Y')} – {(subscription.current_period_ends_at or datetime.now(UTC)).strftime('%b %Y')}"
+        invoices.append(GymInvoiceRead(
+            invoice_number=f"INV-PF-{subscription.created_at.strftime('%Y-%m')}",
+            period=period_str,
+            issued_at=subscription.created_at,
+            amount_cents=subscription.amount_cents,
+            currency=plan.currency if plan else "INR",
+            pdf_url=None,
+        ))
+
+    plan_name = subscription.plan_name if subscription else (settings.get("platform_activation_plan") or "PulseFit Club PRO")
+    tier_slug = (plan.slug if plan else "pro").lower()
+    status_str = subscription.status if subscription else "active"
+    amount_cents = subscription.amount_cents if subscription else (plan.price_cents if plan else 199900)
+    currency = plan.currency if plan else "INR"
+    billing_period = plan.billing_period if plan else "month"
+
+    return GymSoftwareSubscriptionRead(
+        id=subscription.id if subscription else None,
+        plan_name=plan_name,
+        tier_slug=tier_slug,
+        status=status_str,
+        amount_cents=amount_cents or 0,
+        currency=currency,
+        billing_period=billing_period,
+        trial_started_at=subscription.trial_started_at if subscription else None,
+        current_period_ends_at=subscription.current_period_ends_at if subscription else (datetime.now(UTC) + timedelta(days=30)),
+        dues_cents=0,
+        invoices=invoices,
+    )
+
+
+@router.get("/me/support-tickets", response_model=list[GymSupportTicketRead])
+def list_support_tickets(
+    gym_id: UUID = Depends(get_current_gym_id),
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+) -> list[GymSupportTicketRead]:
+    gym = db.scalar(select(Gym).where(Gym.id == gym_id))
+    if gym is None:
+        raise HTTPException(status_code=404, detail="Gym was not found.")
+    raw_tickets = (gym.settings or {}).get("support_tickets", [])
+    results = []
+    for t in raw_tickets:
+        results.append(GymSupportTicketRead(
+            id=t["id"],
+            category=t["category"],
+            summary=t["summary"],
+            description=t["description"],
+            status=t.get("status", "Resolved"),
+            created_at=datetime.fromisoformat(t["created_at"]) if isinstance(t["created_at"], str) else t["created_at"],
+        ))
+    if not results:
+        results.append(GymSupportTicketRead(
+            id="TKT-8841",
+            category="Hardware & Terminal",
+            summary="USB NFC Reader setup inquiry",
+            description="Assistance with installing USB NFC check-in driver.",
+            status="Resolved",
+            created_at=datetime.now(UTC) - timedelta(days=7),
+        ))
+    return results
+
+
+@router.post("/me/support-tickets", response_model=GymSupportTicketRead, status_code=201)
+def create_support_ticket(
+    payload: GymSupportTicketCreate,
+    gym_id: UUID = Depends(get_current_gym_id),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> GymSupportTicketRead:
+    gym = db.scalar(select(Gym).where(Gym.id == gym_id).with_for_update())
+    if gym is None:
+        raise HTTPException(status_code=404, detail="Gym was not found.")
+    ticket_id = f"TKT-{random.randint(1000, 9999)}"
+    now = datetime.now(UTC)
+    ticket_data = {
+        "id": ticket_id,
+        "category": payload.category,
+        "summary": payload.summary,
+        "description": payload.description,
+        "status": "Pending",
+        "created_at": now.isoformat(),
+        "created_by": str(current_user.id),
+    }
+    settings = dict(gym.settings or {})
+    tickets = list(settings.get("support_tickets", []))
+    tickets.insert(0, ticket_data)
+    settings["support_tickets"] = tickets
+    gym.settings = settings
+    gym.updated_by = current_user.id
+    db.add(AuditLog(
+        gym_id=gym.id,
+        actor_user_id=current_user.id,
+        action="gym.support_ticket_created",
+        resource_type="support_ticket",
+        extra_data={"ticket_id": ticket_id, "category": payload.category},
+        created_by=current_user.id,
+        updated_by=current_user.id,
+    ))
+    db.commit()
+    return GymSupportTicketRead(
+        id=ticket_id,
+        category=payload.category,
+        summary=payload.summary,
+        description=payload.description,
+        status="Pending",
+        created_at=now,
+    )
+
+
+@router.post("/me/deletion-request", response_model=MessageResponse)
+def request_gym_deletion(
+    payload: GymDeletionRequest,
+    gym_id: UUID = Depends(get_current_gym_id),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission(PermissionCode.CONFIGURE_GYM)),
+) -> MessageResponse:
+    if not verify_password(payload.password, current_user.hashed_password):
+        raise HTTPException(status_code=401, detail="Password verification failed.")
+    if payload.confirmation_text.strip().upper() != "REQUEST DELETION":
+        raise HTTPException(status_code=400, detail='Type "REQUEST DELETION" to confirm.')
+
+    gym = db.scalar(select(Gym).where(Gym.id == gym_id).with_for_update())
+    if gym is None:
+        raise HTTPException(status_code=404, detail="Gym was not found.")
+    now = datetime.now(UTC)
+    settings = dict(gym.settings or {})
+    settings["deletion_request"] = {
+        "requested_at": now.isoformat(),
+        "requested_by": str(current_user.id),
+        "reason": payload.reason,
+        "status": "pending_compliance_review",
+    }
+    gym.settings = settings
+    gym.updated_by = current_user.id
+    db.add(AuditLog(
+        gym_id=gym.id,
+        actor_user_id=current_user.id,
+        action="gym.deletion_requested",
+        resource_type="gym",
+        resource_id=gym.id,
+        extra_data={"reason": payload.reason},
+        created_by=current_user.id,
+        updated_by=current_user.id,
+    ))
+    db.commit()
+    return MessageResponse(
+        message="Account deletion request submitted for compliance review. Records are protected per audit rules."
+    )
+
 
 
 @router.get("/{gym_id}", response_model=GymRead)

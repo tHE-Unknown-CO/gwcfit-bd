@@ -1,6 +1,7 @@
 ﻿"""Public website fields only; never serialize private staff/account records."""
 import re
 from typing import Literal
+from datetime import datetime
 from uuid import UUID
 from pydantic import BaseModel, EmailStr, Field, HttpUrl, field_validator, model_validator
 
@@ -45,6 +46,7 @@ class WebsiteSocialLink(BaseModel):
 
 
 class GymWebsiteEdit(BaseModel):
+    website_theme: Literal['light', 'dark'] = 'light'
     social_links: list[WebsiteSocialLink] = Field(default_factory=list, max_length=20)
     name: str | None = Field(default=None, min_length=2, max_length=180)
     address: str | None = Field(default=None, max_length=500)
@@ -107,7 +109,24 @@ class WebsiteMembershipPlan(BaseModel):
     features: list[str] = Field(default_factory=list)
 
 
+class WebsiteReview(BaseModel):
+    id: UUID
+    member_label: str
+    rating: int = Field(ge=1, le=5)
+    feedback: str
+    owner_reply: str | None = None
+    created_at: datetime
+
+
+class WebsiteRatingSummary(BaseModel):
+    average_rating: float = 0
+    total_reviews: int = 0
+    distribution: dict[int, int] = Field(default_factory=lambda: {star: 0 for star in range(1, 6)})
+    reviews: list[WebsiteReview] = Field(default_factory=list)
+
+
 class GymWebsiteRead(BaseModel):
+    website_theme: Literal['light', 'dark'] = 'light'
     social_links: list[WebsiteSocialLink] = Field(default_factory=list)
     id: UUID
     name: str
@@ -128,6 +147,7 @@ class GymWebsiteRead(BaseModel):
     trainers: list[WebsitePerson] = Field(default_factory=list)
     owners: list[WebsitePerson] = Field(default_factory=list)
     membership_plans: list[WebsiteMembershipPlan] = Field(default_factory=list)
+    ratings: WebsiteRatingSummary = Field(default_factory=WebsiteRatingSummary)
 
 
 class GymWebsiteEditorRead(BaseModel):

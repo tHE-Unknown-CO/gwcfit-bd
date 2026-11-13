@@ -6,8 +6,10 @@ from app.models.plans import MembershipPlan
 from app.models.trainer import Trainer
 from app.models.user import User
 from app.models.enums import PermissionCode
+from app.models.gym_feedback import GymFeedback
+from app.models.member import Member
 from app.permissions.rbac import has_permission
-from app.schemas.gym_website import GymWebsiteEdit, GymWebsiteRead, WebsitePerson, WebsiteMembershipPlan
+from app.schemas.gym_website import GymWebsiteEdit, GymWebsiteRead, WebsitePerson, WebsiteMembershipPlan, WebsiteRatingSummary, WebsiteReview
 
 
 def website_gym(db, gym_id):
@@ -54,9 +56,35 @@ def public_website(db, gym_id):
     settings = gym.settings or {}
     trainers, owners = website_team(db, gym_id, settings)
     plans = db.scalars(select(MembershipPlan).where(MembershipPlan.gym_id == gym_id, MembershipPlan.is_active.is_(True)).order_by(MembershipPlan.price_cents, MembershipPlan.name)).all()
+    feedback = list(db.scalars(select(GymFeedback).where(
+        GymFeedback.gym_id == gym_id, GymFeedback.is_active.is_(True),
+    ).order_by(GymFeedback.created_at.desc())).all())
+    member_ids = {row.member_id for row in feedback}
+    member_names = {row.id: row.member_name for row in db.scalars(select(Member).where(
+        Member.gym_id == gym_id, Member.id.in_(member_ids), Member.is_active.is_(True),
+    )).all()} if member_ids else {}
+    distribution = {star: 0 for star in range(1, 6)}
+    for row in feedback:
+        distribution[row.rating] += 1
+    public_reviews = []
+    for row in feedback:
+        message = (row.feedback_text or '').strip()
+        if not message:
+            continue
+        name = member_names.get(row.member_id, 'Member').strip() or 'Member'
+        parts = name.split()
+        label = f"{parts[0]} {parts[-1][0]}." if len(parts) > 1 else f"{parts[0][0]}. Member"
+        public_reviews.append(WebsiteReview(id=row.id, member_label=label, rating=row.rating,
+            feedback=message, owner_reply=row.owner_reply, created_at=row.created_at))
+        if len(public_reviews) == 6:
+            break
+    ratings = WebsiteRatingSummary(
+        average_rating=round(sum(row.rating for row in feedback) / len(feedback), 1) if feedback else 0,
+        total_reviews=len(feedback), distribution=distribution, reviews=public_reviews,
+    )
     address = ', '.join(str(part).strip() for part in [gym.address, settings.get('city'), settings.get('state'), settings.get('pincode')] if part and str(part).strip()) or None
-    fields = {key: settings[key] for key in ('description','latitude','longitude','categories','facilities','gallery_photos','hero_photos','social_links','opening_hours','gender_policy','verified','trial_available') if key in settings}
-    return GymWebsiteRead(id=gym.id, name=gym.name, address=address, business_phone=settings.get('business_phone', gym.phone), business_email=settings.get('business_email', gym.email), trainers=trainers, owners=owners, membership_plans=[WebsiteMembershipPlan(id=p.id, name=p.name, description=p.description, duration_days=p.duration_days, price_cents=p.price_cents, currency=p.currency, features=p.features or []) for p in plans], **fields)
+    fields = {key: settings[key] for key in ('website_theme','description','latitude','longitude','categories','facilities','gallery_photos','hero_photos','social_links','opening_hours','gender_policy','verified','trial_available') if key in settings}
+    return GymWebsiteRead(id=gym.id, name=gym.name, address=address, business_phone=settings.get('business_phone', gym.phone), business_email=settings.get('business_email', gym.email), trainers=trainers, owners=owners, membership_plans=[WebsiteMembershipPlan(id=p.id, name=p.name, description=p.description, duration_days=p.duration_days, price_cents=p.price_cents, currency=p.currency, features=p.features or []) for p in plans], ratings=ratings, **fields)
 
 
 def edit_profile(settings, trainers=None, owners=None, gym=None):

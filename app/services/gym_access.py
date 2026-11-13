@@ -32,7 +32,10 @@ def platform_expired(db, gym):
 def require_active_gym(db, user):
     if user.role == RoleName.SUPER_ADMIN.value or user.gym_id is None:
         return
-    gym = db.get(Gym, user.gym_id)
+    if hasattr(db, "get"):
+        gym = db.get(Gym, user.gym_id)
+    else:
+        gym = db.scalar(select(Gym).where(Gym.id == user.gym_id))
     if gym and (getattr(gym, "settings", None) or {}).get("suspension_reason") == "platform_unpaid" and gym.status != "active":
         message = "Your gym is suspended because the platform membership payment is overdue. Please contact the developer, pay the platform fee and request activation." if user.role == "gym_owner" else "Your gym's platform access is suspended. Please contact your gym owner to restore access."
         raise HTTPException(403, message)

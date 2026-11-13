@@ -15,7 +15,8 @@ from app.models.gym import Gym
 from app.models.gym_inquiry import GymInquiry
 from app.models.login_event import LoginEvent
 from app.models.member import Member
-from app.models.billing import Subscription
+from app.models.billing import Payment, Subscription
+from app.models.plans import MembershipPlan
 from app.models.platform_plan import PlatformPlan
 from app.models.trainer import Trainer
 from app.models.user import User
@@ -46,6 +47,9 @@ def _public_user(user: User) -> AuthenticatedUser:
         full_name=user.full_name,
         role=RoleName(user.role),
         permissions=sorted(get_effective_permissions(user), key=lambda permission: permission.value),
+        phone=getattr(user, "phone", None),
+        is_email_verified=bool(getattr(user, "is_email_verified", False)),
+        profile=getattr(user, "profile", None) or {},
     )
 
 
@@ -91,7 +95,12 @@ def _member_code_for_user(user: User) -> str:
     return f"MBR-{user.id.hex.upper()}"
 
 
-def _ensure_member_profile_for_user(db: Session, user: User, gym: Gym) -> Member:
+def _ensure_member_profile_for_user(
+    db: Session,
+    user: User,
+    gym: Gym,
+    plan: MembershipPlan | None = None,
+) -> Member:
     member = db.scalar(
         select(Member).where(
             Member.gym_id == gym.id,
@@ -100,6 +109,8 @@ def _ensure_member_profile_for_user(db: Session, user: User, gym: Gym) -> Member
         )
     )
     if member is not None:
+        if plan is not None and not member.membership_plan_id:
+            member.membership_plan_id = plan.id
         return member
 
     member = db.scalar(
@@ -112,10 +123,17 @@ def _ensure_member_profile_for_user(db: Session, user: User, gym: Gym) -> Member
     )
     if member is not None:
         member.user_id = user.id
+        user_phone = getattr(user, "phone", None)
+        if user_phone:
+            member.phone = user_phone
         member.updated_by = user.id
+        if plan is not None and not member.membership_plan_id:
+            member.membership_plan_id = plan.id
         return member
 
     first_name, last_name = _split_member_name(user.full_name)
+    initial_status = "pending_payment" if plan is not None else "active"
+    user_phone = getattr(user, "phone", None)
     member = Member(
         gym_id=gym.id,
         user_id=user.id,
@@ -123,8 +141,9 @@ def _ensure_member_profile_for_user(db: Session, user: User, gym: Gym) -> Member
         first_name=first_name,
         last_name=last_name,
         email=user.email,
-        phone=getattr(user, "phone", None),
-        status="active",
+        phone=user_phone,
+        membership_plan_id=plan.id if plan is not None else None,
+        status=initial_status,
         joined_at=datetime.now(UTC),
         emergency_contact={},
         extra_data={},
@@ -132,6 +151,28 @@ def _ensure_member_profile_for_user(db: Session, user: User, gym: Gym) -> Member
         updated_by=user.id,
     )
     db.add(member)
+    db.flush()
+
+    if plan is not None:
+        payment = Payment(
+            gym_id=gym.id,
+            member_id=member.id,
+            membership_plan_id=plan.id,
+            amount_cents=plan.price_cents,
+            currency=plan.currency,
+            method="invitation_checkout",
+            status="pending",
+            provider_reference=f"INV-{int(datetime.now(UTC).timestamp())}",
+            extra_data={
+                "duration_days": plan.duration_days,
+                "plan_name": plan.name,
+                "onboarding_channel": "invitation",
+            },
+            created_by=user.id,
+            updated_by=user.id,
+        )
+        db.add(payment)
+
     return member
 
 
@@ -257,7 +298,18 @@ def register_owner(db: Session, payload: OwnerRegistrationRequest) -> AuthRespon
 
 def register_existing_gym_user(db: Session, payload: GymUserRegistrationRequest) -> AuthResponse:
     if _existing_user(db, payload.email):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered.")
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This email address is already registered.")
+
+    clean_phone = payload.phone.strip() if payload.phone else None
+    if clean_phone:
+        existing_phone_user = db.scalar(
+            select(User.id).where(User.phone == clean_phone, User.is_active.is_(True))
+        )
+        existing_phone_member = db.scalar(
+            select(Member.id).where(Member.phone == clean_phone, Member.is_active.is_(True))
+        )
+        if existing_phone_user is not None or existing_phone_member is not None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This mobile number is already registered.")
 
     invitation = invitation_service.get_valid_invitation(db, payload.invitation_token, lock=True)
     invitation_role = RoleName(invitation.role)
@@ -277,9 +329,25 @@ def register_existing_gym_user(db: Session, payload: GymUserRegistrationRequest)
     if gym is None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The invited gym is unavailable.")
 
+    selected_plan: MembershipPlan | None = None
+    if invitation_role == RoleName.MEMBER and payload.membership_plan_id is not None:
+        selected_plan = db.scalar(
+            select(MembershipPlan).where(
+                MembershipPlan.id == payload.membership_plan_id,
+                MembershipPlan.gym_id == gym.id,
+                MembershipPlan.is_active.is_(True),
+            )
+        )
+        if selected_plan is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Selected membership plan was not found or is inactive for this gym.",
+            )
+
     user = User(
         gym_id=gym.id,
         email=payload.email.lower(),
+        phone=clean_phone,
         hashed_password=hash_password(payload.password),
         full_name=payload.full_name,
         role=invitation_role.value,
@@ -287,13 +355,12 @@ def register_existing_gym_user(db: Session, payload: GymUserRegistrationRequest)
     db.add(user)
     db.flush()
     if invitation_role == RoleName.MEMBER:
-        _ensure_member_profile_for_user(db, user, gym)
+        _ensure_member_profile_for_user(db, user, gym, plan=selected_plan)
     elif invitation_role == RoleName.TRAINER:
         _ensure_trainer_profile_for_user(db, user, gym)
 
     invitation_service.mark_consumed(db, invitation, user)
 
-    require_active_gym(db, user)
     tokens = _issue_tokens(user)
     user.refresh_token_hash = hash_token(tokens.refresh_token)
     db.commit()

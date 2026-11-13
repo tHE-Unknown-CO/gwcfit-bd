@@ -103,6 +103,7 @@ def sync_platform_notifications(db, recipient_id=None):
 
 
 def deliver_mobile_push(db):
+
     # Each worker locks its batch; Expo failures leave the item pending for the next cycle.
     pending = db.scalars(select(Notification).where(
         Notification.payload["push_pending"].as_boolean().is_(True),
@@ -158,7 +159,8 @@ def deliver_mobile_push(db):
                 data = {"notificationId": str(item.id), "receiverId": str(item.user_id),
                         **{k: item.payload[k] for k in ("category", "route", "resource_id", "important") if k in item.payload}}
                 response = httpx.post("https://exp.host/--/api/v2/push/send", headers=headers, timeout=10,
-                                      json=[{"to": t, "title": item.title, "body": item.body, "sound": "default",
+                                      json=[{"to": t, "title": "PulseFit update" if item.payload.get("private_preview") else item.title,
+                                             "body": "Open PulseFit to view your notification." if item.payload.get("private_preview") else item.body, "sound": "default",
                                              "priority": "high", "ttl": 86400, "channelId": "platform-alerts", "data": data}
                                             for t in send_tokens])
                 response.raise_for_status()

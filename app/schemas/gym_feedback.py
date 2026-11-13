@@ -14,6 +14,8 @@ class MemberGymFeedbackRead(BaseModel):
     review_month: date
     rating: int
     feedback_text: str | None = None
+    owner_reply: str | None = None
+    replied_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 

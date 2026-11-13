@@ -5,6 +5,7 @@ from app.api.v1 import (
     auth,
     diet_plans,
     developer_portal,
+    existing_member_onboarding,
     gyms,
     invitations,
     member,
@@ -37,6 +38,7 @@ def api_root() -> dict[str, str]:
 
 api_router.include_router(auth.router)
 api_router.include_router(invitations.router)
+api_router.include_router(existing_member_onboarding.router)
 api_router.include_router(platform_plans.router)
 api_router.include_router(developer_portal.router)
 api_router.include_router(super_admin.router)

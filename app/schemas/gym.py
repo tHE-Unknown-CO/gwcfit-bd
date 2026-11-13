@@ -77,3 +77,48 @@ class PublicGymDirectoryRead(BaseModel):
     plan_name: str | None
     subscription_status: str | None
     created_at: datetime
+
+
+class GymInvoiceRead(BaseModel):
+    invoice_number: str
+    period: str
+    issued_at: datetime
+    amount_cents: int
+    currency: str = "INR"
+    pdf_url: str | None = None
+
+
+class GymSoftwareSubscriptionRead(BaseModel):
+    id: UUID | None = None
+    plan_name: str
+    tier_slug: str
+    status: str
+    amount_cents: int
+    currency: str = "INR"
+    billing_period: str | None = "month"
+    trial_started_at: datetime | None = None
+    current_period_ends_at: datetime | None = None
+    dues_cents: int = 0
+    invoices: list[GymInvoiceRead] = Field(default_factory=list)
+
+
+class GymSupportTicketCreate(BaseModel):
+    category: str = Field(min_length=2, max_length=80)
+    summary: str = Field(min_length=2, max_length=180)
+    description: str = Field(min_length=5, max_length=2000)
+
+
+class GymSupportTicketRead(BaseModel):
+    id: str
+    category: str
+    summary: str
+    description: str
+    status: str
+    created_at: datetime
+
+
+class GymDeletionRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+    confirmation_text: str = Field(min_length=5, max_length=50)
+    password: str = Field(min_length=1, max_length=72)
+

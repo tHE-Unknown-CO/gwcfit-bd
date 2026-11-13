@@ -44,11 +44,17 @@ def refresh_platform_notifications():
         sync_platform_notifications(db)
 
 
-def process_mobile_notifications():
+def deliver_pending_notifications():
     from app.database.session import SessionLocal
+    from app.services.notification_push import deliver_one, import_pending
+    from app.services.notification_service import process_events
     from app.services.platform_notifications import deliver_mobile_push
     with SessionLocal() as db:
+        process_events(db)
         deliver_mobile_push(db)
+        import_pending(db)
+    for _ in range(10):
+        deliver_one()
 
 
 @asynccontextmanager
@@ -79,7 +85,7 @@ async def lifespan(app):
     listener = asyncio.create_task(asyncio.to_thread(hub.listen, asyncio.get_running_loop()))
     tasks = [asyncio.create_task(monitor()),
              asyncio.create_task(worker(hub.sync_needed, refresh_platform_notifications, 30)),
-             asyncio.create_task(worker(hub.push_needed, process_mobile_notifications, 5))]
+             asyncio.create_task(worker(hub.push_needed, deliver_pending_notifications, 30))]
     try:
         yield
     finally:

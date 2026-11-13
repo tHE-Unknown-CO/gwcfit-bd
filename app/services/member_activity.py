@@ -47,6 +47,15 @@ def logged_calories(extra: dict, day: date, offset: int) -> int:
                 total += max(0, int(log.get("calories_burned") or 0))
         except (ValueError, TypeError, KeyError):
             continue
+    for completion in extra.get("workout_completions", []):
+        try:
+            stamp = datetime.fromisoformat(str(completion["completed_at"]).replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=UTC)
+            if stamp.astimezone(tz).date() == day and completion.get("status") == "completed":
+                total += max(0, int(completion.get("calories_burned") or 180))
+        except (ValueError, TypeError, KeyError):
+            continue
     return total
 
 
@@ -58,28 +67,27 @@ def activity_day(extra: dict, day: date, offset: int, today: date) -> MemberActi
     # describe the same walk, so use the higher total rather than adding both.
     previous_logged = saved.get("calories_logged", saved.get("calories_completed", 0))
     logged = previous_logged if day != today and "calories_completed" in saved else max(previous_logged, logged_calories(extra, day, offset))
-    archived_weight = saved.get("calorie_estimate_weight_kg") if day != today else None
+    archived_weight = saved.get("calorie_estimate_weight_kg") if day != today and not saved.get("calorie_estimate_uses_default_weight") else None
     weight = archived_weight if archived_weight is not None else extra.get("weight")
     try:
         weight = float(weight)
-        default_weight = not isfinite(weight) or weight <= 0
+        has_weight = isfinite(weight) and weight > 0
     except (TypeError, ValueError):
-        default_weight = True
-    if default_weight:
-        weight = 70.0
-    if archived_weight is not None:
-        default_weight = saved.get("calorie_estimate_uses_default_weight", False)
+        weight = None
+        has_weight = False
     # Level-walking active energy: 0.5 kcal/kg/km, excluding resting energy.
     # Derived from the ACSM horizontal VO2 term (0.1 mL/kg/m) at 5 kcal/L O2.
     # https://pmc.ncbi.nlm.nih.gov/articles/PMC7896743/
-    estimated = round(sum(hours) * 0.75 / 1000 * weight * 0.5)
+    effective_weight = weight if has_weight and weight is not None else 70.0
+    uses_default_weight = not has_weight
+    estimated = round(sum(hours) * 0.75 / 1000 * effective_weight * 0.5)
     calories = max(logged, estimated)
     calorie_source = "steps" if estimated > logged else "logged" if logged > 0 else "none"
     return MemberActivityDay(
         activity_date=day, steps=sum(hours), distance_km=round(sum(hours) * 0.75 / 1000, 4),
         hourly_steps=hours, calories_completed=calories, calories_target=target,
         calories_logged=logged, calories_estimated=estimated, calories_source=calorie_source,
-        calorie_estimate_weight_kg=weight, calorie_estimate_uses_default_weight=default_weight,
+        calorie_estimate_weight_kg=effective_weight, calorie_estimate_uses_default_weight=uses_default_weight,
         calories_remaining=max(0, target - calories),
         completion_percentage=round(calories / target * 100, 2) if target else 0,
         source=saved.get("source"), updated_at=saved.get("updated_at"),

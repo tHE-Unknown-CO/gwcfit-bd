@@ -44,10 +44,23 @@ class InvitationValidateRequest(BaseModel):
         return value.strip()
 
 
+class InvitationPlanItem(BaseModel):
+    id: UUID
+    name: str
+    description: str | None = None
+    price_cents: int
+    currency: str = "USD"
+    duration_days: int
+
+
 class InvitationValidation(BaseModel):
     valid: bool = True
     role: RoleName
     gym_id: UUID | None
     gym_name: str | None
     email: EmailStr | None
+    phone: str | None = None
+    invited_name: str | None = None
+    invitation_type: str = "standard"
     expires_at: datetime
+    plans: list[InvitationPlanItem] = Field(default_factory=list)

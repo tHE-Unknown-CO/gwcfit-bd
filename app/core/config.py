@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,6 +25,15 @@ LOCAL_CORS_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:8081",
     "http://127.0.0.1:8082",
+]
+DEFAULT_TRUSTED_PROXIES = [
+    "127.0.0.1",
+    "::1",
+    "localhost",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "fc00::/7",
 ]
 
 
@@ -50,12 +59,42 @@ class Settings(BaseSettings):
     cors_origin_regex: str | None = LOCAL_CORS_ORIGIN_REGEX
     rate_limit_per_minute: int = Field(default=120, gt=0)
     auth_rate_limit_per_minute: int = Field(default=10, gt=0)
+    auth_login_ip_limit_per_minute: int = Field(default=300, gt=0)
+    auth_login_account_limit_per_minute: int = Field(default=10, gt=0)
+    auth_login_failed_ip_limit_per_minute: int = Field(default=25, gt=0)
+    auth_register_ip_limit_per_minute: int = Field(default=20, gt=0)
+    auth_forgot_password_account_limit_per_window: int = Field(default=3, gt=0)
+    auth_forgot_password_window_seconds: int = Field(default=900, gt=0)
+    auth_forgot_password_ip_limit_per_window: int = Field(default=20, gt=0)
+    invitation_validate_limit_per_minute: int = Field(default=30, gt=0)
+    invitation_token_limit_per_minute: int = Field(default=10, gt=0)
     public_write_rate_limit_per_minute: int = Field(default=30, gt=0)
+    rate_limit_redis_enabled: bool = True
+    trusted_proxies: list[str] = Field(default_factory=lambda: DEFAULT_TRUSTED_PROXIES.copy())
     max_request_body_bytes: int = Field(default=1_048_576, ge=16_384, le=10_485_760)
     storage_provider: str = "s3"
     expo_push_access_token: str | None = None
+    notification_retention_days: int = Field(default=0, ge=0)
     s3_bucket_name: str | None = None
     cloudinary_cloud_name: str | None = None
+
+    @field_validator("trusted_proxies", mode="before")
+    @classmethod
+    def assemble_trusted_proxies(cls, v: object) -> list[str]:
+        if isinstance(v, str):
+            v = v.strip()
+            if v.startswith("[") and v.endswith("]"):
+                try:
+                    import json
+                    parsed = json.loads(v)
+                    if isinstance(parsed, list):
+                        return [str(item).strip() for item in parsed if str(item).strip()]
+                except Exception:
+                    pass
+            return [part.strip() for part in v.split(",") if part.strip()]
+        if isinstance(v, (list, tuple, set)):
+            return [str(item).strip() for item in v if str(item).strip()]
+        return DEFAULT_TRUSTED_PROXIES.copy()
 
     @model_validator(mode="after")
     def validate_production_secrets(self) -> "Settings":
@@ -71,6 +110,8 @@ class Settings(BaseSettings):
                 raise ValueError("CORS_ORIGINS must contain an explicit production allowlist.")
             if self.cors_origins == LOCAL_CORS_ORIGINS:
                 raise ValueError("CORS_ORIGINS must not use the development allowlist in production.")
+            if any(p in {"*", "0.0.0.0/0", "::/0"} for p in self.trusted_proxies):
+                raise ValueError("TRUSTED_PROXIES must not trust all IP addresses (* or 0.0.0.0/0) in production.")
         return self
 
 

@@ -1,7 +1,7 @@
 import uuid
-from datetime import date
+from datetime import date, datetime
 
-from sqlalchemy import CheckConstraint, Date, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -21,3 +21,6 @@ class TrainerFeedback(TenantMixin, EnterpriseMixin, Base):
     rating: Mapped[int] = mapped_column(Integer, nullable=False)
     feedback_option: Mapped[str | None] = mapped_column(String(120), nullable=True)
     feedback_text: Mapped[str | None] = mapped_column(String(1200), nullable=True)
+    owner_reply: Mapped[str | None] = mapped_column(String(1200), nullable=True)
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    replied_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)

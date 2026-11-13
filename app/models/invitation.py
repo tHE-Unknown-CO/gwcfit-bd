@@ -17,6 +17,14 @@ class Invitation(EnterpriseMixin, Base):
     )
     role: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     email: Mapped[str | None] = mapped_column(String(320), nullable=True, index=True)
+    phone: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    invited_name: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    invitation_type: Mapped[str] = mapped_column(
+        String(40), default="standard", server_default="standard", nullable=False, index=True
+    )
+    existing_member_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("members.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     token_hash: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, index=True)
     status: Mapped[str] = mapped_column(
         String(32), default=InvitationStatus.ACTIVE.value, server_default="active", nullable=False, index=True
@@ -31,3 +39,4 @@ class Invitation(EnterpriseMixin, Base):
 
     gym = relationship("Gym")
     used_by_user = relationship("User", foreign_keys=[used_by])
+    existing_member = relationship("Member", foreign_keys=[existing_member_id])
