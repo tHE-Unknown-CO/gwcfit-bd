@@ -48,7 +48,8 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                         "path": request.url.path,
                         "status_code": status_code,
                         "duration_ms": duration_ms,
-                        "client_ip": request.client.host if request.client else None,
+                        "client_ip": getattr(request.state, "client_ip", None)
+                        or (request.client.host if request.client else None),
                     },
                     separators=(",", ":"),
                 )

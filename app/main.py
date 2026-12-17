@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.router import api_router
@@ -39,9 +39,19 @@ def suspend_expired_platform_gyms():
 
 def refresh_platform_notifications():
     from app.database.session import SessionLocal
+    from app.services.membership_expiry_notifications import sync_all_member_expiry_notifications
     from app.services.platform_notifications import sync_platform_notifications
     with SessionLocal() as db:
-        sync_platform_notifications(db)
+        try:
+            sync_platform_notifications(db)
+        except Exception:
+            db.rollback()
+            logger.exception("Platform notification sync failed")
+        try:
+            sync_all_member_expiry_notifications(db)
+        except Exception:
+            db.rollback()
+            logger.exception("Member membership expiry notification sync failed")
 
 
 def deliver_pending_notifications():
@@ -101,7 +111,9 @@ app = FastAPI(
     lifespan=lifespan,
     title=settings.app_name,
     version="1.0.0",
-    openapi_url=f"{settings.api_v1_prefix}/openapi.json",
+    openapi_url=None if settings.environment.lower() in {"production", "prod"} else f"{settings.api_v1_prefix}/openapi.json",
+    docs_url=None if settings.environment.lower() in {"production", "prod"} else "/docs",
+    redoc_url=None if settings.environment.lower() in {"production", "prod"} else "/redoc",
 )
 
 app.add_middleware(GZipMiddleware, minimum_size=1_000)
@@ -114,7 +126,7 @@ cors_options = {
     "allow_credentials": True,
     "allow_methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     "allow_headers": ["Accept", "Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
-    "expose_headers": ["Location", "Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-Request-ID"],
+    "expose_headers": ["Location", "Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-Request-ID", "X-Plan-Restriction"],
 }
 cors_policy = CORSMiddleware(app, **cors_options)
 app.add_middleware(CORSMiddleware, **cors_options)
@@ -157,8 +169,18 @@ def _error_response(request: Request, status_code: int, message: str, *, code: s
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
     message = exc.detail if isinstance(exc.detail, str) else "The request could not be completed."
-    response = _error_response(request, exc.status_code, message)
-    response.headers.update(exc.headers or {})
+    headers = dict(exc.headers or {})
+    custom_code = headers.pop("X-Attendance-Error-Code", None)
+    plan_restriction = headers.get("X-Plan-Restriction")
+    response = _error_response(
+        request,
+        exc.status_code,
+        message,
+        code=custom_code or (plan_restriction.upper() if plan_restriction else None),
+    )
+    response.headers.update(headers)
+    if custom_code:
+        response.headers["X-Attendance-Error-Code"] = custom_code
     return response
 
 
@@ -178,6 +200,33 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         code="VALIDATION_ERROR",
         details=details,
     )
+
+
+@app.exception_handler(SQLAlchemyError)
+async def sqlalchemy_exception_handler(request: Request, exc: SQLAlchemyError):
+    request_id = get_request_id(request)
+    if isinstance(exc, IntegrityError):
+        logger.warning("Database integrity conflict request_id=%s type=%s", request_id, type(exc).__name__)
+        response = _error_response(
+            request,
+            status.HTTP_409_CONFLICT,
+            "The requested database operation conflicts with existing records.",
+            code="DATABASE_CONFLICT",
+        )
+    else:
+        logger.error("Database operation failed request_id=%s type=%s", request_id, type(exc).__name__)
+        response = _error_response(
+            request,
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "A database service error occurred. Please retry shortly.",
+            code="DATABASE_UNAVAILABLE",
+        )
+    origin = request.headers.get("origin")
+    if origin and cors_policy.is_allowed_origin(origin):
+        response.headers.update(cors_policy.simple_headers)
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers.add_vary_header("Origin")
+    return response
 
 
 @app.exception_handler(Exception)
@@ -215,11 +264,13 @@ def readiness_check(db: Session = Depends(get_db)) -> dict[str, str]:
 
 @app.get("/", tags=["system"])
 def root() -> dict[str, str]:
-    return {
+    payload: dict[str, str] = {
         "name": settings.app_name,
-        "docs": "/docs",
         "health": "/health",
     }
+    if settings.environment.lower() not in {"production", "prod"}:
+        payload["docs"] = "/docs"
+    return payload
 
 
 @app.get("/favicon.ico", include_in_schema=False)

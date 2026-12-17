@@ -19,7 +19,8 @@ def create_token(
     permissions: list[str] | None = None,
     extra_claims: dict | None = None,
 ) -> str:
-    expires_at = datetime.now(UTC) + expires_delta
+    now = datetime.now(UTC)
+    expires_at = now + expires_delta
     user_id = str(subject)
     payload = {
         "sub": user_id,
@@ -29,10 +30,12 @@ def create_token(
         "gym_id": str(gym_id) if gym_id else None,
         "permissions": permissions or [],
         "exp": expires_at,
-        "iat": datetime.now(UTC),
+        "iat": now,
+        "iat_ms": int(now.timestamp() * 1000),
         "iss": settings.jwt_issuer,
         "aud": settings.jwt_audience,
         "jti": str(uuid4()),
+        "auth_app": "pulsefit-super-admin" if role == "super_admin" else "pulsefit-app",
     }
     if extra_claims:
         payload.update(extra_claims)

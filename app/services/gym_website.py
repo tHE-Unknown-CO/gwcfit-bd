@@ -7,6 +7,7 @@ from app.models.trainer import Trainer
 from app.models.user import User
 from app.models.enums import PermissionCode
 from app.models.gym_feedback import GymFeedback
+from app.models.member_inquiry import MemberInquiry
 from app.models.member import Member
 from app.permissions.rbac import has_permission
 from app.schemas.gym_website import GymWebsiteEdit, GymWebsiteRead, WebsitePerson, WebsiteMembershipPlan, WebsiteRatingSummary, WebsiteReview
@@ -51,7 +52,7 @@ def website_team(db, gym_id, settings, include_hidden=False):
     return people(trainers, 'trainer'), people(owners, 'owner')
 
 
-def public_website(db, gym_id):
+def public_website(db, gym_id, price_access_token=None):
     gym = website_gym(db, gym_id)
     settings = gym.settings or {}
     trainers, owners = website_team(db, gym_id, settings)
@@ -84,7 +85,15 @@ def public_website(db, gym_id):
     )
     address = ', '.join(str(part).strip() for part in [gym.address, settings.get('city'), settings.get('state'), settings.get('pincode')] if part and str(part).strip()) or None
     fields = {key: settings[key] for key in ('website_theme','description','latitude','longitude','categories','facilities','gallery_photos','hero_photos','social_links','opening_hours','gender_policy','verified','trial_available') if key in settings}
-    return GymWebsiteRead(id=gym.id, name=gym.name, address=address, business_phone=settings.get('business_phone', gym.phone), business_email=settings.get('business_email', gym.email), trainers=trainers, owners=owners, membership_plans=[WebsiteMembershipPlan(id=p.id, name=p.name, description=p.description, duration_days=p.duration_days, price_cents=p.price_cents, currency=p.currency, features=p.features or []) for p in plans], ratings=ratings, **fields)
+    prices_unlocked = False
+    if price_access_token:
+        prices_unlocked = db.scalar(select(MemberInquiry.id).where(
+            MemberInquiry.gym_id == gym.id,
+            MemberInquiry.is_active.is_(True),
+            MemberInquiry.source == "website",
+            MemberInquiry.price_access_token_hash == price_access_token,
+        ).limit(1)) is not None
+    return GymWebsiteRead(id=gym.id, name=gym.name, address=address, business_phone=settings.get('business_phone', gym.phone), business_email=settings.get('business_email', gym.email), trainers=trainers, owners=owners, membership_plans=[WebsiteMembershipPlan(id=p.id, name=p.name, description=p.description, duration_days=p.duration_days, price_cents=p.price_cents, currency=p.currency, features=p.features or []) for p in plans], ratings=ratings, prices_unlocked=prices_unlocked, **fields)
 
 
 def edit_profile(settings, trainers=None, owners=None, gym=None):

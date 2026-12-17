@@ -16,10 +16,25 @@ from app.models.user import User
 from app.permissions.rbac import has_permission
 from app.repositories.base import TenantRepository
 from app.schemas.common import MessageResponse
-from app.schemas.member import MemberCreate, MemberRead, MemberUpdate
+from app.schemas.member import MemberCreate, MemberRead, MemberUpdate, normalize_member_gender
 from app.services.auth import _ensure_member_profile_for_user
+from app.services.member_activity import redact_member_extra_data_for_staff
+from app.services.nutrition_engine import auto_assign_default_diet_plan
 
 router = APIRouter(prefix="/members", tags=["members"])
+
+
+def _serialize_member_for_staff(member: Member, *, is_assigned_trainer: bool = False) -> MemberRead:
+    """Return MemberRead with private member health & activity metadata redacted for staff."""
+    serialized = MemberRead.model_validate(member)
+    return serialized.model_copy(
+        update={
+            "extra_data": redact_member_extra_data_for_staff(
+                member.extra_data,
+                is_assigned_trainer=is_assigned_trainer,
+            )
+        }
+    )
 
 
 def _require_gym_id(user: User) -> UUID:
@@ -135,7 +150,8 @@ def list_members(
         statement = statement.where(Member.trainer_id == trainer_id)
 
     statement = statement.offset(skip).limit(min(limit, 200))
-    return list(db.scalars(statement).all())
+    is_trainer = current_user.role == RoleName.TRAINER.value
+    return [_serialize_member_for_staff(m, is_assigned_trainer=is_trainer) for m in db.scalars(statement).all()]
 
 
 @router.post("", response_model=MemberRead, status_code=201)
@@ -154,7 +170,19 @@ def create_member(
     if existing_member_code is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Member code already exists for this gym.")
     member_payload = payload.model_dump()
-    return TenantRepository(Member, db, gym_id).create(member_payload, actor_id=current_user.id)
+    top_gender = member_payload.pop("gender", None)
+    extra_data = dict(member_payload.get("extra_data") or {})
+    if top_gender is not None:
+        extra_data["gender"] = top_gender
+    elif "gender" in extra_data:
+        try:
+            extra_data["gender"] = normalize_member_gender(extra_data.get("gender"))
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    member_payload["extra_data"] = extra_data
+    member = TenantRepository(Member, db, gym_id).create(member_payload, actor_id=current_user.id)
+    auto_assign_default_diet_plan(db, member, actor_id=current_user.id, commit=True)
+    return member
 
 
 @router.get("/me", response_model=MemberRead)
@@ -203,7 +231,8 @@ def search_members(
         statement = statement.where(Member.trainer_id == trainer_id)
 
     statement = statement.offset(skip).limit(min(limit, 200))
-    return list(db.scalars(statement).all())
+    is_trainer = current_user.role == RoleName.TRAINER.value
+    return [_serialize_member_for_staff(m, is_assigned_trainer=is_trainer) for m in db.scalars(statement).all()]
 
 
 @router.get("/{member_id}", response_model=MemberRead)
@@ -213,7 +242,8 @@ def get_member(
     current_user: User = Depends(get_current_user),
 ):
     if has_permission(current_user, PermissionCode.MANAGE_MEMBERS):
-        return _get_member_for_gym_admin(db, member_id, _require_gym_id(current_user))
+        member = _get_member_for_gym_admin(db, member_id, _require_gym_id(current_user))
+        return _serialize_member_for_staff(member, is_assigned_trainer=False)
 
     if current_user.role == RoleName.TRAINER.value:
         trainer = _get_current_trainer(db, current_user)
@@ -223,7 +253,7 @@ def get_member(
         member = _get_member_for_gym_admin(db, member_id, _require_gym_id(current_user))
         if member.trainer_id != trainer.id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Trainer may only access assigned members.")
-        return member
+        return _serialize_member_for_staff(member, is_assigned_trainer=True)
 
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Member access is denied.")
 
@@ -239,11 +269,35 @@ def update_member(
     repo = TenantRepository(Member, db, gym_id)
     member = _get_member_for_gym_admin(db, member_id, gym_id)
     member_payload = payload.model_dump(exclude_unset=True)
-    return repo.update(
+    has_top_gender = "gender" in member_payload
+    top_gender = member_payload.pop("gender", None)
+    if has_top_gender or ("extra_data" in member_payload and isinstance(member_payload["extra_data"], dict)):
+        # Preserve member's private health/activity keys so staff updates cannot tamper with or erase them
+        existing_extra = member.extra_data if isinstance(member.extra_data, dict) else {}
+        incoming_extra = (
+            member_payload["extra_data"]
+            if "extra_data" in member_payload and isinstance(member_payload["extra_data"], dict)
+            else {}
+        )
+        incoming_safe = redact_member_extra_data_for_staff(incoming_extra)
+        if "gender" in incoming_safe:
+            try:
+                incoming_safe["gender"] = normalize_member_gender(incoming_safe.get("gender"))
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        merged_extra = {**existing_extra, **incoming_safe}
+        if has_top_gender:
+            if top_gender is None:
+                merged_extra.pop("gender", None)
+            else:
+                merged_extra["gender"] = top_gender
+        member_payload["extra_data"] = merged_extra
+    updated = repo.update(
         member,
         member_payload,
         actor_id=current_user.id,
     )
+    return _serialize_member_for_staff(updated, is_assigned_trainer=False)
 
 
 @router.delete("/{member_id}", response_model=MessageResponse)

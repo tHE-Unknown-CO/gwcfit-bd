@@ -95,12 +95,17 @@ def test_owner_approval_assigns_plan_and_cannot_extend_twice(monkeypatch):
     payment = make_payment(member, plan.id)
     db = FakeSession(scalar_results=[payment, member, payment])
     owner = make_user(RoleName.GYM_OWNER, gym_id=gym.id)
-    result = checkout.review(payment.id, checkout.ReviewRequest(decision="approve"), db, gym.id, owner)
+    approval = checkout.ReviewRequest(
+        decision="approve",
+        verified_reference=payment.provider_reference,
+        verified_amount_cents=payment.amount_cents,
+    )
+    result = checkout.review(payment.id, approval, db, gym.id, owner)
     assert result["status"] == "paid" and member.membership_plan_id == plan.id
     assert member.membership_ends_at == datetime.now(UTC).date() + timedelta(days=29)
     expiry = member.membership_ends_at
     with pytest.raises(HTTPException) as error:
-        checkout.review(payment.id, checkout.ReviewRequest(decision="approve"), db, gym.id, owner)
+        checkout.review(payment.id, approval, db, gym.id, owner)
     assert error.value.status_code == 409 and member.membership_ends_at == expiry
 
 

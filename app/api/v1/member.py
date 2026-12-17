@@ -2,10 +2,10 @@ from __future__ import annotations
 from app.models.attendance import daily_visit_limit, checkout_ready, require_checkout_ready
 
 from datetime import UTC, date, datetime, time, timedelta, timezone
-from typing import Any
+from typing import Annotated, Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -13,9 +13,10 @@ from sqlalchemy.orm import Session
 from app.database.session import get_db
 from app.auth.jwt import create_token
 from app.dependencies.permissions import require_member
+from app.middleware.request_context import get_request_id
 from app.models.attendance import Attendance, MAX_DAILY_VISITS
 from app.models.billing import Payment
-from app.models.enums import AttendanceSource
+from app.models.enums import AttendanceSource, AttendanceVerificationMethod, QrTokenMode
 from app.models.gym import Gym
 from app.models.member import Member
 from app.models.notification import Notification
@@ -25,6 +26,8 @@ from app.models.trainer_feedback import TrainerFeedback
 from app.models.gym_feedback import GymFeedback
 from app.models.user import User
 from app.schemas.member_dashboard import (
+    ActivityGoalSettings,
+    ActivityGoalSettingsUpdate,
     JsonDict,
     MemberActivitySync, MemberActivityDay, MemberActivityHistory,
     MemberAttendanceRecord,
@@ -35,9 +38,21 @@ from app.schemas.member_dashboard import (
     MemberGoalCreate,
     MemberGoalRead,
     MemberGoalUpdate,
+    MemberHealthSettings,
+    MemberHealthSettingsUpdate,
+    DefaultMealCatalogRead,
+    DailyScheduleSlotRead,
+    DueRemindersCheckResponse,
+    MemberGenerateMealPlanRequest,
     MemberMealComplete,
     MemberMealPlanCreate,
     MemberMealPlanRead,
+    MemberNutritionDaySlot,
+    MemberNutritionDaySummary,
+    MemberNutritionLogUpdate,
+    NutritionReminderSettingsRead,
+    NutritionReminderSettingsUpdate,
+    ReminderSoundUploadRequest,
     MemberAvailablePlan,
     MemberMembershipHistoryItem,
     MemberMembershipRead,
@@ -55,17 +70,79 @@ from app.schemas.member_dashboard import (
     RedeemPerkRequest,
     RedeemPerkResponse,
     MemberTrainerRead,
-    
+    DefaultWorkoutProgramSelect,
     MemberWorkoutComplete,
     MemberWorkoutRead,
+    MemberWorkoutScheduleOverview,
     SupportTicketCreate,
     SupportTicketRead,
 )
 from app.schemas.trainer_feedback import MemberTrainerFeedbackRead, TrainerFeedbackUpsert
 from app.schemas.gym_feedback import MemberGymFeedbackRead, GymFeedbackUpsert
 from app.services.auth import _ensure_member_profile_for_user
+from app.services.default_meals import (
+    DEFAULT_WORKOUT_MEAL_PLANS,
+    _is_trainer_assigned_diet_plan,
+    build_weekly_nutrition_schedule,
+    can_member_delete_diet_plan,
+    default_meal_uuid,
+    generate_workout_based_diet_plan,
+    meal_completed_on_date,
+    persist_daily_nutrition_update,
+    remove_meal_completion_on_date,
+    resolve_effective_meal_plans_for_date,
+    serialize_default_meal_catalog,
+    set_default_meal_plan_dismissed,
+)
+from app.services.nutrition_reminders import (
+    delete_custom_alarm_sound,
+    evaluate_due_nutrition_reminders,
+    get_member_reminder_settings,
+    read_custom_alarm_sound,
+    save_member_reminder_settings,
+    validate_and_store_custom_alarm_sound,
+)
+from app.services.default_workouts import (
+    DEFAULT_WEEKLY_PROGRAMS,
+    apply_member_gender_to_sessions,
+    build_default_workout_plans,
+    build_effective_member_workout_plans,
+    build_weekly_schedule_overview,
+    extract_scheduled_days_from_plan,
+    find_default_workout_by_id,
+)
+from app.services.membership_expiry_notifications import (
+    days_remaining_inclusive,
+    gym_local_today,
+    resolve_member_membership_period,
+    sync_member_expiry_notification_for_member,
+)
+from app.services.nutrition_engine import apply_workout_completion_to_nutrition
+from app.services.workout_metrics import (
+    compute_monthly_workout_consistency,
+    estimate_workout_duration_minutes,
+    estimate_workout_energy_kcal,
+    extract_day_workout_item,
+    is_plan_scheduled_for_date,
+    parse_completion_local_date,
+    resolve_gym_tz,
+)
+from app.services.workout_warmups import build_workout_warmup
 
-from app.services.member_activity import activity_day, merge_activity, snapshot_today, record_calorie_target
+from app.services.member_activity import (
+    activity_day,
+    check_goal_achievement_notifications,
+    clear_activity_history,
+    compute_activity_aggregates,
+    disconnect_activity_source,
+    get_activity_goal_settings,
+    get_member_health_settings,
+    merge_activity,
+    record_calorie_target,
+    snapshot_today,
+    update_activity_goal_settings,
+    update_member_health_settings,
+)
 
 router = APIRouter(prefix="/member", tags=["member dashboard"])
 
@@ -252,8 +329,30 @@ def _today_window() -> tuple[datetime, datetime]:
     return start, start + timedelta(days=1)
 
 
+def _member_day_window(db: Session, member: Member) -> tuple[datetime, datetime]:
+    gym = db.get(Gym, member.gym_id)
+    if gym is not None:
+        from app.services.attendance_verification import gym_day_window
+        start, end, _, _ = gym_day_window(gym)
+        return start, end
+    return _today_window()
+
+
+def _member_audit_ctx(request: Request):
+    from app.services.attendance_verification import RequestAuditContext
+    client_ip = getattr(request.state, "client_ip", None)
+    if not client_ip and request.client is not None:
+        client_ip = request.client.host
+    return RequestAuditContext(
+        request_id=get_request_id(request),
+        client_ip=client_ip,
+        user_agent=request.headers.get("user-agent"),
+        idempotency_key=request.headers.get("idempotency-key"),
+    )
+
+
 def _attendance_today(db: Session, member: Member) -> Attendance | None:
-    start, end = _today_window()
+    start, end = _member_day_window(db, member)
     statement = (
         select(Attendance)
         .where(
@@ -269,7 +368,7 @@ def _attendance_today(db: Session, member: Member) -> Attendance | None:
 
 
 def _attendance_count_today(db: Session, member: Member) -> int:
-    start, end = _today_window()
+    start, end = _member_day_window(db, member)
     return len(list(db.scalars(select(Attendance.id).where(
         Attendance.gym_id == member.gym_id,
         Attendance.member_id == member.id,
@@ -299,7 +398,11 @@ def _completion_status(logs: list[Any], key: str, resource_id: UUID) -> str:
     return "not_started"
 
 
-def _profile_response(member: Member) -> MemberProfileRead:
+def _profile_response(
+    member: Member,
+    *,
+    workout_overview: dict[str, Any] | None = None,
+) -> MemberProfileRead:
     extra = _as_dict(member.extra_data)
     height = _safe_float(extra.get("height"))
     weight = _safe_float(extra.get("weight"))
@@ -326,7 +429,55 @@ def _profile_response(member: Member) -> MemberProfileRead:
         membership_plan_uuid=member.membership_plan_id,
         membership_plan_name=member.membership_plan_name,
         membership_status=_membership_status(member),
+        workout_source=workout_overview.get("source") if workout_overview else None,
+        active_workout_program_name=workout_overview.get("active_program_name") if workout_overview else None,
+        today_workout_title=workout_overview.get("today_workout_title") if workout_overview else None,
+        weekly_workout_repeat_rule=workout_overview.get("repeat_rule") if workout_overview else None,
     )
+
+
+def _resolve_effective_workout_plans(
+    trainer_plans: list[Any],
+    member: Member,
+    gym: Gym | None,
+    *,
+    db: Session | None = None,
+    payments: list[Payment] | None = None,
+) -> list[Any]:
+    """Merge trainer-assigned plans with default workouts for any unassigned valid days."""
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    return build_effective_member_workout_plans(
+        trainer_plans=trainer_plans,
+        member=member,
+        gym=gym,
+        today=today,
+        tz=gym_tz,
+        db=db,
+        payments=payments,
+    )
+
+
+def _safe_profile_workout_overview(db: Session, member: Member) -> dict[str, Any] | None:
+    try:
+        gym = (
+            db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+            if hasattr(db, "scalar")
+            else None
+        )
+        trainer_plans = _get_workout_plans(db, member) if hasattr(db, "scalars") else []
+        gym_tz = resolve_gym_tz(gym)
+        today = gym_local_today(gym) if gym is not None else _today()
+        return build_weekly_schedule_overview(
+            member=member,
+            gym=gym,
+            trainer_plans=trainer_plans,
+            today=today,
+            tz=gym_tz,
+            db=db,
+        )
+    except Exception:
+        return None
 
 
 def _payment_response(payment: Payment, member: Member) -> MemberPaymentRead:
@@ -366,19 +517,130 @@ def _attendance_response(record: Attendance, member: Member) -> MemberAttendance
         check_in_at=record.check_in_at,
         check_out_at=record.check_out_at,
         source=record.source,
+        verification_method=record.verification_method,
         status="checked_out" if record.check_out_at else "checked_in",
         notes=record.notes,
     )
 
 
-def _workout_response(plan: WorkoutPlan, member: Member) -> MemberWorkoutRead:
+def _workout_response(
+    plan: WorkoutPlan,
+    member: Member,
+    *,
+    gym: Gym | None = None,
+    all_plans: list[WorkoutPlan] | None = None,
+) -> MemberWorkoutRead:
     extra = _as_dict(member.extra_data)
-    sessions = [item for item in _as_list(plan.sessions) if isinstance(item, dict)]
+    raw_sessions = [item for item in _as_list(plan.sessions) if isinstance(item, dict)]
+    sessions = apply_member_gender_to_sessions(raw_sessions, member)
     completions = _as_list(extra.get("workout_completions"))
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+
     completed_count = sum(
         1 for item in completions if isinstance(item, dict) and str(item.get("workout_plan_uuid")) == str(plan.id)
     )
-    status_value = _completion_status(completions, "workout_plan_uuid", plan.id)
+    assigned_today = is_plan_scheduled_for_date(
+        starts_at=plan.starts_at,
+        ends_at=plan.ends_at,
+        sessions=sessions,
+        target_date=today,
+    )
+    today_item = extract_day_workout_item(sessions, today) if assigned_today else _extract_today_item(sessions)
+    today_plan_completions = [
+        item
+        for item in completions
+        if isinstance(item, dict)
+        and str(item.get("workout_plan_uuid")) == str(plan.id)
+        and str(item.get("status") or "completed").lower() == "completed"
+        and parse_completion_local_date(item.get("completed_at"), gym_tz) == today
+    ]
+    completed_today = len(today_plan_completions) > 0
+    status_value = "completed" if completed_today else "not_started"
+
+    resolved_category = getattr(plan, "category", None) or (_as_dict(sessions[0]).get("category") if sessions else None)
+    resolved_workout_type = getattr(plan, "workout_type", None) or (_as_dict(sessions[0]).get("workout_type") if sessions else None)
+    warmup_payload = build_workout_warmup(
+        member=member,
+        workout_type=resolved_workout_type,
+        category=resolved_category,
+        title=plan.title,
+        goal=plan.goal,
+        today_workout=today_item,
+        sessions=sessions,
+    )
+    warmup_duration = int(warmup_payload.get("duration_minutes") or 0) if assigned_today else 0
+
+    member_weight_kg = _safe_float(extra.get("weight"))
+    base_planned_duration = estimate_workout_duration_minutes(
+        today_workout=today_item,
+        sessions=sessions,
+        is_assigned_today=assigned_today,
+    )
+    planned_duration = (base_planned_duration + warmup_duration) if assigned_today else 0
+    planned_calories = (
+        estimate_workout_energy_kcal(
+            duration_minutes=planned_duration,
+            today_workout=today_item,
+            level=plan.level,
+            goal=plan.goal,
+            weight_kg=member_weight_kg,
+        )
+        if assigned_today
+        else 0
+    )
+
+    if completed_today:
+        fallback_done_duration = planned_duration if planned_duration > 0 else (
+            estimate_workout_duration_minutes(
+                today_workout=today_item,
+                sessions=sessions,
+                is_assigned_today=True,
+            )
+            + int(warmup_payload.get("duration_minutes") or 0)
+        )
+        fallback_done_calories = planned_calories if planned_calories > 0 else estimate_workout_energy_kcal(
+            duration_minutes=fallback_done_duration,
+            today_workout=today_item,
+            level=plan.level,
+            goal=plan.goal,
+            weight_kg=member_weight_kg,
+        )
+        done_duration = sum(
+            max(1, int(round(float(item["duration_minutes"]))))
+            if item.get("duration_minutes") is not None and _safe_float(item.get("duration_minutes")) and float(item["duration_minutes"]) > 0
+            else fallback_done_duration
+            for item in today_plan_completions
+        )
+        done_calories = sum(
+            max(1, int(round(float(item["calories_burned"]))))
+            if item.get("calories_burned") is not None and _safe_float(item.get("calories_burned")) and float(item["calories_burned"]) > 0
+            else fallback_done_calories
+            for item in today_plan_completions
+        )
+    else:
+        done_duration = 0
+        done_calories = 0
+
+    monthly = compute_monthly_workout_consistency(
+        completions=completions,
+        plans=all_plans if all_plans is not None else [plan],
+        today=today,
+        tz=gym_tz,
+    )
+
+    is_default_plan = bool(getattr(plan, "is_default_plan", False))
+    workout_source = str(getattr(plan, "workout_source", "default" if is_default_plan else "trainer"))
+    scheduled_days_raw = getattr(plan, "scheduled_days", None)
+    scheduled_days = (
+        [str(d) for d in scheduled_days_raw]
+        if isinstance(scheduled_days_raw, list) and scheduled_days_raw
+        else extract_scheduled_days_from_plan(plan)
+    )
+    weekly_frequency = int(getattr(plan, "weekly_frequency", len(scheduled_days) or 1) or 1)
+    first_session_notes = _as_dict(sessions[0]).get("trainer_notes") if sessions else None
+    trainer_notes = getattr(plan, "trainer_notes", None) or first_session_notes
+
     return MemberWorkoutRead(
         workout_plan_uuid=plan.id,
         workout_plan_name=plan.title,
@@ -392,41 +654,197 @@ def _workout_response(plan: WorkoutPlan, member: Member) -> MemberWorkoutRead:
         level=plan.level,
         starts_at=plan.starts_at,
         ends_at=plan.ends_at,
-        today_workout=_extract_today_item(sessions),
+        today_workout=today_item,
         weekly_plan=sessions,
         sessions=sessions,
         completion_status=status_value,
         completed_workouts=completed_count,
-        missed_workouts=0,
-        weekly_consistency=min(100.0, float(completed_count) * 20.0),
+        missed_workouts=max(0, monthly.get("monthly_elapsed_target_days", monthly["monthly_target_days"]) - monthly["monthly_completed_days"]),
+        weekly_consistency=monthly["monthly_consistency"],
+        is_assigned_today=assigned_today,
+        completed_today=completed_today,
+        today_duration_minutes=planned_duration,
+        today_completed_duration_minutes=done_duration,
+        today_calories_kcal=planned_calories,
+        today_completed_calories_kcal=done_calories,
+        monthly_consistency=monthly["monthly_consistency"],
+        monthly_completed_days=monthly["monthly_completed_days"],
+        monthly_target_days=monthly["monthly_target_days"],
+        monthly_month_label=monthly["monthly_month_label"],
         personal_records=[item for item in _as_list(extra.get("personal_records")) if isinstance(item, dict)],
-        trainer_notes=_as_dict(sessions[0]).get("trainer_notes") if sessions else None,
+        trainer_notes=trainer_notes,
+        category=resolved_category,
+        is_default_plan=is_default_plan,
+        workout_source=workout_source,
+        workout_type=resolved_workout_type,
+        program_key=getattr(plan, "program_key", None),
+        program_name=getattr(plan, "program_name", None),
+        scheduled_days=scheduled_days,
+        weekly_frequency=weekly_frequency,
+        completed_this_week=int(getattr(plan, "completed_this_week", 0) or 0),
+        cycle_completed_sessions=int(getattr(plan, "cycle_completed_sessions", 0) or 0),
+        cycle_total_sessions=int(getattr(plan, "cycle_total_sessions", 0) or 0),
+        cycle_completed_weeks=int(getattr(plan, "cycle_completed_weeks", 0) or 0),
+        repeat_summary=getattr(plan, "repeat_summary", None),
+        warmup=warmup_payload,
     )
 
 
-def _meal_response(plan: DietPlan, member: Member) -> MemberMealPlanRead:
+def _meal_response(
+    plan: Any,
+    member: Member,
+    *,
+    day_state: dict[str, Any] | None = None,
+    tz: Any = UTC,
+) -> MemberMealPlanRead:
     extra = _as_dict(member.extra_data)
-    meals = [item for item in _as_list(plan.meals) if isinstance(item, dict)]
+    meals = [item for item in _as_list(getattr(plan, "meals", None)) if isinstance(item, dict)]
     completions = _as_list(extra.get("meal_completions"))
     first_meal = _as_dict(meals[0] if meals else {})
+
+    is_default = bool(getattr(plan, "is_default_plan", False))
+    trainer_id = getattr(plan, "trainer_id", None)
+    if is_default:
+        source = "default"
+    elif _is_trainer_assigned_diet_plan(plan, member):
+        source = "trainer"
+    else:
+        source = "personal"
+
+    target_dt = day_state["target_date"] if day_state is not None else None
+    wctx = day_state["workout_ctx"] if day_state is not None else None
+    if target_dt is not None:
+        status_str = "completed" if meal_completed_on_date(completions, plan.id, target_dt, tz=tz) else "not_started"
+    else:
+        status_str = _completion_status(completions, "meal_plan_uuid", plan.id)
+
+    notes = getattr(plan, "trainer_notes", None) or first_meal.get("trainer_notes")
+    water_target = (
+        getattr(plan, "water_target_ml", None)
+        or (day_state["water_target_ml"] if day_state is not None else None)
+        or first_meal.get("water_target_ml")
+        or extra.get("water_target_ml")
+    )
+
     return MemberMealPlanRead(
         meal_plan_uuid=plan.id,
         meal_plan_name=plan.title,
         gym_uuid=plan.gym_id,
-        gym_name=plan.gym_name,
+        gym_name=getattr(plan, "gym_name", None),
         member_uuid=member.id,
         member_name=member.member_name,
-        trainer_uuid=plan.trainer_id,
-        trainer_name=plan.trainer_name,
+        trainer_uuid=trainer_id,
+        trainer_name=getattr(plan, "trainer_name", None),
         category=getattr(plan, "category", None) or "Dietary",
-        calories_per_day=plan.calories_per_day,
-        starts_at=plan.starts_at,
-        ends_at=plan.ends_at,
+        calories_per_day=int(getattr(plan, "calories_per_day", 0) or 0),
+        starts_at=getattr(plan, "starts_at", None),
+        ends_at=getattr(plan, "ends_at", None),
         today_meal_plan=_extract_today_item(meals),
         meals=meals,
-        water_target_ml=first_meal.get("water_target_ml") or extra.get("water_target_ml"),
-        trainer_notes=first_meal.get("trainer_notes"),
-        completion_status=_completion_status(completions, "meal_plan_uuid", plan.id),
+        water_target_ml=water_target,
+        water_intake_ml=int(day_state["water_logged_ml"]) if day_state is not None else 0,
+        trainer_notes=notes,
+        completion_status=status_str,
+        is_default_plan=is_default,
+        meal_source=source,
+        target_date=target_dt,
+        day_name=day_state["day_name"] if day_state is not None else None,
+        matched_workout_title=wctx.workout_title if wctx is not None else None,
+        matched_workout_source=wctx.workout_source if wctx is not None else None,
+        matched_workout_profile=wctx.workout_profile if wctx is not None else None,
+        macro_split=day_state["macro_split"] if day_state is not None else getattr(plan, "macro_split_json", None),
+        base_target_kcal=day_state["base_target_kcal"] if day_state is not None else None,
+        active_burn_kcal=int(day_state["active_burn_kcal"]) if day_state is not None else 0,
+        total_target_kcal=day_state["total_target_kcal"] if day_state is not None else None,
+        food_logged_kcal=int(day_state["food_logged_kcal"]) if day_state is not None else 0,
+        target_protein_g=day_state["target_protein_g"] if day_state is not None else None,
+        target_carbs_g=day_state["target_carbs_g"] if day_state is not None else None,
+        target_fat_g=day_state["target_fat_g"] if day_state is not None else None,
+        macro_target_locked=bool(day_state["macro_target_locked"]) if day_state is not None else False,
+    )
+
+
+def _build_nutrition_day_summary(
+    *,
+    db: Session,
+    member: Member,
+    gym: Gym | None,
+    target_date: date,
+    today: date,
+    tz: Any,
+    db_diet_plans: list[DietPlan] | None = None,
+    trainer_workouts: list[Any] | None = None,
+) -> MemberNutritionDaySummary:
+    diet_plans = db_diet_plans if db_diet_plans is not None else _get_meal_plans(db, member)
+    workouts = trainer_workouts if trainer_workouts is not None else _get_workout_plans(db, member, limit=100)
+    day_state = resolve_effective_meal_plans_for_date(
+        db=db,
+        member=member,
+        gym=gym,
+        db_diet_plans=diet_plans,
+        trainer_workouts=workouts,
+        target_date=target_date,
+        tz=tz,
+    )
+    weekly = build_weekly_nutrition_schedule(
+        db=db,
+        member=member,
+        gym=gym,
+        db_diet_plans=diet_plans,
+        trainer_workouts=workouts,
+        anchor_date=target_date,
+        today=today,
+        tz=tz,
+    )
+    wctx = day_state["workout_ctx"]
+    plans_read = [_meal_response(p, member, day_state=day_state, tz=tz) for p in day_state["effective_plans"]]
+    return MemberNutritionDaySummary(
+        date=day_state["target_date"],
+        day_name=day_state["day_name"],
+        date_label=day_state["date_label"],
+        is_today=(day_state["target_date"] == today),
+        meal_source=day_state["meal_source"],
+        is_default_plan=day_state["is_default_plan"],
+        assigned_trainer_name=day_state.get("assigned_trainer_name"),
+        plan_source_label=day_state.get("plan_source_label"),
+        plan_source_description=day_state.get("plan_source_description"),
+        default_plan_dismissed=bool(day_state.get("default_plan_dismissed", False)),
+        removed_default_foods=list(day_state.get("removed_default_foods") or []),
+        completed_food_ids=list(day_state.get("completed_food_ids") or []),
+        total_intakes=int(day_state.get("total_intakes") or 0),
+        completed_intakes=int(day_state.get("completed_intakes") or 0),
+        all_meals_completed=bool(day_state.get("all_meals_completed", False)),
+        reminder_settings=NutritionReminderSettingsRead(**(day_state.get("reminder_settings") or {})),
+        daily_schedule=[DailyScheduleSlotRead(**s) for s in (day_state.get("daily_schedule") or [])],
+        matched_workout_key=wctx.workout_key,
+        matched_workout_title=wctx.workout_title,
+        matched_workout_source=wctx.workout_source,
+        matched_workout_profile=wctx.workout_profile,
+        matched_workout_uuid=wctx.workout_uuid,
+        is_rest_day=wctx.is_rest_day,
+        base_target_kcal=day_state["base_target_kcal"],
+        active_burn_kcal=day_state["active_burn_kcal"],
+        effective_burn_kcal=day_state["effective_burn_kcal"],
+        total_target_kcal=day_state["total_target_kcal"],
+        food_logged_kcal=day_state["food_logged_kcal"],
+        remaining_kcal=day_state["remaining_kcal"],
+        manual_calorie_offset=day_state["manual_calorie_offset"],
+        macro_split=day_state["macro_split"],
+        target_protein_g=day_state["target_protein_g"],
+        target_carbs_g=day_state["target_carbs_g"],
+        target_fat_g=day_state["target_fat_g"],
+        logged_protein_g=day_state["logged_protein_g"],
+        logged_carbs_g=day_state["logged_carbs_g"],
+        logged_fat_g=day_state["logged_fat_g"],
+        macro_target_locked=day_state["macro_target_locked"],
+        water_logged_ml=day_state["water_logged_ml"],
+        water_target_ml=day_state["water_target_ml"],
+        workout_sessions_completed=day_state["workout_sessions_completed"],
+        pre_workout_tip=day_state.get("pre_workout_tip"),
+        post_workout_tip=day_state.get("post_workout_tip"),
+        hydration_tip=day_state.get("hydration_tip"),
+        plans=plans_read,
+        weekly_schedule=[MemberNutritionDaySlot(**slot) for slot in weekly],
     )
 
 
@@ -571,13 +989,49 @@ def get_member_dashboard(
     profile = _profile_response(member)
     payments = _get_payments(db, member)
     attendance = _attendance_today(db, member)
-    workouts = _get_workout_plans(db, member, limit=1)
-    meals = _get_meal_plans(db, member, limit=1)
+    trainer_workouts = _get_workout_plans(db, member, limit=100)
+    workouts = _resolve_effective_workout_plans(trainer_workouts, member, gym, db=db, payments=payments)
+    meals = _get_meal_plans(db, member, limit=100)
+    gym_tz = resolve_gym_tz(gym)
+    gym_today = gym_local_today(gym)
+    today_nutrition_state = resolve_effective_meal_plans_for_date(
+        db=db,
+        member=member,
+        gym=gym,
+        db_diet_plans=meals,
+        trainer_workouts=trainer_workouts,
+        target_date=gym_today,
+        tz=gym_tz,
+    )
+    today_effective_meal = today_nutrition_state["primary_plan"]
     classes = [_class_response(raw, gym, member) for raw in _gym_classes(gym)]
     upcoming_class = next((item for item in classes if item.booking_status in {"booked", "available"}), None)
     pending_payments = [payment for payment in payments if str(payment.status) in {"pending", "failed"}]
     progress_logs = _as_list(_as_dict(member.extra_data).get("progress_logs"))
     latest_progress = _as_dict(progress_logs[0]) if progress_logs else {}
+    _, resolved_plan_name, current_start, current_end = resolve_member_membership_period(
+        db, member, payments=payments
+    )
+    resolved_status = "expired" if current_end and current_end < gym_today else profile.membership_status
+    try:
+        sync_member_expiry_notification_for_member(db, member, gym=gym, payments=payments)
+    except Exception:
+        if hasattr(db, "rollback"):
+            db.rollback()
+
+    today_plan = next(
+        (
+            plan
+            for plan in workouts
+            if is_plan_scheduled_for_date(
+                starts_at=plan.starts_at,
+                ends_at=plan.ends_at,
+                sessions=[item for item in _as_list(plan.sessions) if isinstance(item, dict)],
+                target_date=gym_today,
+            )
+        ),
+        workouts[0] if workouts else None,
+    )
 
     return MemberDashboardSummary(
         member_uuid=member.id,
@@ -585,13 +1039,19 @@ def get_member_dashboard(
         gym_uuid=gym.id,
         gym_name=gym.name,
         profile_photo=profile.profile_photo,
-        membership_status=profile.membership_status,
-        membership_expiry_date=member.membership_ends_at,
-        days_remaining=_days_remaining(member.membership_ends_at),
+        membership_plan_name=resolved_plan_name or profile.membership_plan_name,
+        membership_status=resolved_status,
+        membership_start_date=current_start,
+        membership_expiry_date=current_end,
+        days_remaining=days_remaining_inclusive(current_end, gym_today),
         assigned_trainer_name=member.trainer_name,
         today_attendance_status="checked_in" if attendance and not attendance.check_out_at else "not_checked_in",
-        today_workout_plan=_workout_response(workouts[0], member) if workouts else None,
-        today_meal_plan=_meal_response(meals[0], member) if meals else None,
+        today_workout_plan=_workout_response(today_plan, member, gym=gym, all_plans=workouts) if today_plan else None,
+        today_meal_plan=(
+            _meal_response(today_effective_meal, member, day_state=today_nutrition_state, tz=gym_tz)
+            if today_effective_meal is not None
+            else None
+        ),
         pending_payment_amount_cents=sum(payment.amount_cents for payment in pending_payments),
         pending_payment_currency=pending_payments[0].currency if pending_payments else "USD",
         upcoming_class=upcoming_class,
@@ -614,7 +1074,9 @@ def get_member_profile(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_member),
 ) -> MemberProfileRead:
-    return _profile_response(_get_current_member(db, current_user))
+    member = _get_current_member(db, current_user)
+    overview = _safe_profile_workout_overview(db, member)
+    return _profile_response(member, workout_overview=overview)
 
 
 @router.patch("/profile", response_model=MemberProfileRead)
@@ -632,7 +1094,7 @@ def update_member_profile(
         current_user.phone = values["phone"]
     if "emergency_contact" in values:
         member.emergency_contact = _as_dict(values["emergency_contact"])
-    for key in ("address", "height", "weight", "fitness_goal", "profile_photo"):
+    for key in ("gender", "address", "height", "weight", "fitness_goal", "profile_photo"):
         if key in values:
             extra[key] = values[key]
             _set_user_profile(current_user, key, values[key])
@@ -644,7 +1106,8 @@ def update_member_profile(
     current_user.updated_by = current_user.id
     db.commit()
     db.refresh(member)
-    return _profile_response(member)
+    overview = _safe_profile_workout_overview(db, member)
+    return _profile_response(member, workout_overview=overview)
 
 
 @router.get("/membership", response_model=MemberMembershipRead)
@@ -777,10 +1240,13 @@ def get_member_attendance(
 
 @router.post("/attendance/qr-token", response_model=MemberAttendanceQrToken)
 def create_member_attendance_qr_token(
+    request: Request,
     action: str = Query(pattern="^(check_in|check_out)$"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_member),
 ) -> MemberAttendanceQrToken:
+    from app.services.attendance_verification import issue_opaque_qr_token
+
     member = _get_current_member(db, current_user)
     today_record = _attendance_today(db, member)
     today_visits = _attendance_count_today(db, member)
@@ -793,61 +1259,106 @@ def create_member_attendance_qr_token(
 
     if action == "check_out":
         require_checkout_ready(today_record)
-    expires_in = 120
-    token = create_token(
-        subject=member.id,
-        token_type="attendance_qr",
-        role="member",
+    raw_token, _, ttl = issue_opaque_qr_token(
+        db,
         gym_id=member.gym_id,
-        expires_delta=timedelta(seconds=expires_in),
-        extra_claims={"action": action, "jti": str(uuid4())},
+        actor=current_user,
+        mode=QrTokenMode.MEMBER_PASS,
+        action_hint=action,
+        audit_ctx=_member_audit_ctx(request),
     )
-    return MemberAttendanceQrToken(token=token, action=action, expires_in_seconds=expires_in)
+    return MemberAttendanceQrToken(token=raw_token, action=action, expires_in_seconds=ttl)
 
 
 @router.post("/attendance/check-in", response_model=MemberAttendanceRecord, status_code=201)
 def check_in_member(
+    request: Request,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_member),
 ) -> MemberAttendanceRecord:
-    member = _get_current_member(db, current_user)
+    from app.services.attendance_verification import (
+        get_active_gym_or_raise,
+        get_gym_attendance_policy,
+        record_legacy_verified_attendance,
+    )
+
+    member = db.scalar(
+        select(Member)
+        .where(Member.user_id == current_user.id, Member.gym_id == current_user.gym_id, Member.is_active.is_(True))
+        .with_for_update()
+    )
+    if member is None:
+        member = _get_current_member(db, current_user)
+    gym = get_active_gym_or_raise(db, member.gym_id)
+    policy = get_gym_attendance_policy(gym)
+    if not policy.allow_member_self_checkin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Self check-in is disabled by gym policy. Use NFC tap or dynamic QR at the desk.",
+            headers={"X-Attendance-Error-Code": "POLICY_DISABLED"},
+        )
     existing = _attendance_today(db, member)
     if existing and existing.check_out_at is None:
         return _attendance_response(existing, member)
-    if _attendance_count_today(db, member) >= daily_visit_limit(db, member):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Your membership plan daily visit limit has been reached.")
 
-    attendance = Attendance(
-        gym_id=member.gym_id,
-        member_id=member.id,
-        trainer_id=member.trainer_id,
-        check_in_at=_now(),
-        source=AttendanceSource.MANUAL.value,
+    attendance, _ = record_legacy_verified_attendance(
+        db,
+        gym=gym,
+        member=member,
+        actor=current_user,
+        action_hint="check_in",
+        source=AttendanceSource.MANUAL,
+        verification_method=AttendanceVerificationMethod.MEMBER_SELF,
         notes="Member self check-in",
-        device_payload={"actor": "member_dashboard"},
-        created_by=current_user.id,
-        updated_by=current_user.id,
+        extra_payload={"actor": "member_dashboard"},
+        audit_ctx=_member_audit_ctx(request),
     )
-    db.add(attendance)
-    db.commit()
-    db.refresh(attendance)
     return _attendance_response(attendance, member)
 
 
 @router.post("/attendance/check-out", response_model=MemberAttendanceRecord)
 def check_out_member(
+    request: Request,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_member),
 ) -> MemberAttendanceRecord:
-    member = _get_current_member(db, current_user)
-    attendance = _attendance_today(db, member)
-    if attendance is None or attendance.check_out_at is not None:
+    from app.services.attendance_verification import (
+        get_active_gym_or_raise,
+        get_gym_attendance_policy,
+        record_legacy_verified_attendance,
+    )
+
+    member = db.scalar(
+        select(Member)
+        .where(Member.user_id == current_user.id, Member.gym_id == current_user.gym_id, Member.is_active.is_(True))
+        .with_for_update()
+    )
+    if member is None:
+        member = _get_current_member(db, current_user)
+    gym = get_active_gym_or_raise(db, member.gym_id)
+    policy = get_gym_attendance_policy(gym)
+    if not policy.allow_member_self_checkin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Self check-out is disabled by gym policy. Use NFC tap or dynamic QR at the desk.",
+            headers={"X-Attendance-Error-Code": "POLICY_DISABLED"},
+        )
+    existing = _attendance_today(db, member)
+    if existing is None or existing.check_out_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No active check-in was found.")
-    require_checkout_ready(attendance)
-    attendance.check_out_at = _now()
-    attendance.updated_by = current_user.id
-    db.commit()
-    db.refresh(attendance)
+
+    attendance, _ = record_legacy_verified_attendance(
+        db,
+        gym=gym,
+        member=member,
+        actor=current_user,
+        action_hint="check_out",
+        source=AttendanceSource.MANUAL,
+        verification_method=AttendanceVerificationMethod.MEMBER_SELF,
+        notes="Member self check-out",
+        extra_payload={"actor": "member_dashboard"},
+        audit_ctx=_member_audit_ctx(request),
+    )
     return _attendance_response(attendance, member)
 
 
@@ -857,7 +1368,72 @@ def get_member_workouts(
     current_user: User = Depends(require_member),
 ) -> list[MemberWorkoutRead]:
     member = _get_current_member(db, current_user)
-    return [_workout_response(plan, member) for plan in _get_workout_plans(db, member)]
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    trainer_plans = _get_workout_plans(db, member)
+    plans = _resolve_effective_workout_plans(trainer_plans, member, gym, db=db)
+    return [_workout_response(plan, member, gym=gym, all_plans=plans) for plan in plans]
+
+
+@router.get("/workouts/schedule", response_model=MemberWorkoutScheduleOverview)
+def get_member_workout_schedule(
+    week_offset: Annotated[int, Query(ge=0, le=52)] = 0,
+    horizon_days: Annotated[int, Query(ge=7, le=366)] = 60,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> MemberWorkoutScheduleOverview:
+    member = _get_current_member(db, current_user)
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    trainer_plans = _get_workout_plans(db, member)
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    overview = build_weekly_schedule_overview(
+        member=member,
+        gym=gym,
+        trainer_plans=trainer_plans,
+        today=today,
+        tz=gym_tz,
+        db=db,
+        week_offset=week_offset,
+        horizon_days=horizon_days,
+    )
+    return MemberWorkoutScheduleOverview(**overview)
+
+
+@router.put("/workouts/default-program", response_model=MemberWorkoutScheduleOverview)
+def select_default_workout_program(
+    payload: DefaultWorkoutProgramSelect,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> MemberWorkoutScheduleOverview:
+    member = _get_current_member(db, current_user, lock=True)
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    extra = dict(_as_dict(member.extra_data))
+    if payload.program_key is None:
+        extra.pop("default_workout_program", None)
+    else:
+        if payload.program_key not in DEFAULT_WEEKLY_PROGRAMS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Unsupported default workout program.",
+            )
+        extra["default_workout_program"] = payload.program_key
+    member.extra_data = extra
+    member.updated_by = current_user.id
+    db.commit()
+    db.refresh(member)
+
+    trainer_plans = _get_workout_plans(db, member)
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    overview = build_weekly_schedule_overview(
+        member=member,
+        gym=gym,
+        trainer_plans=trainer_plans,
+        today=today,
+        tz=gym_tz,
+        db=db,
+    )
+    return MemberWorkoutScheduleOverview(**overview)
 
 
 @router.post("/workouts/{plan_id}/complete", response_model=MemberWorkoutRead)
@@ -868,7 +1444,11 @@ def complete_member_workout(
     current_user: User = Depends(require_member),
 ) -> MemberWorkoutRead:
     member = _get_current_member(db, current_user)
-    plan = db.scalar(
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+
+    plan: Any = db.scalar(
         select(WorkoutPlan).where(
             WorkoutPlan.id == plan_id,
             WorkoutPlan.gym_id == member.gym_id,
@@ -876,37 +1456,251 @@ def complete_member_workout(
             WorkoutPlan.is_active.is_(True),
         )
     )
+    is_default_completion = False
+    trainer_plans = _get_workout_plans(db, member)
+    if plan is None:
+        # Allow completing any active default fallback workout (for valid days not covered by trainer)
+        plan, _ = find_default_workout_by_id(
+            plan_id=plan_id,
+            member=member,
+            gym=gym,
+            today=today,
+            tz=gym_tz,
+            trainer_plans=trainer_plans,
+            db=db,
+        )
+        is_default_completion = plan is not None
     if plan is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workout plan was not found.")
+
     extra = _as_dict(member.extra_data)
     completions = _as_list(extra.get("workout_completions"))
-    completions.insert(
-        0,
-        {
-            "workout_plan_uuid": str(plan.id),
-            "workout_plan_name": plan.title,
-            "completed_at": _now().isoformat(),
-            "status": "completed",
-            "notes": payload.notes if payload else None,
-            "exercises": payload.exercises if payload else [],
-        },
+    sessions = [item for item in _as_list(plan.sessions) if isinstance(item, dict)]
+    today_item = extract_day_workout_item(sessions, today) or _extract_today_item(sessions)
+    planned_duration = estimate_workout_duration_minutes(
+        today_workout=today_item,
+        sessions=sessions,
+        is_assigned_today=True,
     )
+    recorded_duration = (
+        int(payload.duration_minutes)
+        if payload is not None and payload.duration_minutes is not None and payload.duration_minutes > 0
+        else planned_duration
+    )
+    recorded_calories = (
+        int(payload.calories_burned)
+        if payload is not None and payload.calories_burned is not None and payload.calories_burned > 0
+        else estimate_workout_energy_kcal(
+            duration_minutes=recorded_duration,
+            today_workout=today_item,
+            level=plan.level,
+            goal=plan.goal,
+            weight_kg=_safe_float(extra.get("weight")),
+        )
+    )
+    completion_record: dict[str, Any] = {
+        "workout_plan_uuid": str(plan.id),
+        "workout_plan_name": plan.title,
+        "completed_at": _now().isoformat(),
+        "status": "completed",
+        "duration_minutes": recorded_duration,
+        "calories_burned": recorded_calories,
+        "notes": payload.notes if payload else None,
+        "exercises": payload.exercises if payload else [],
+    }
+    if is_default_completion:
+        completion_record["is_default"] = True
+        completion_record["workout_type"] = getattr(plan, "workout_type", None)
+        completion_record["program_key"] = getattr(plan, "program_key", None)
+
+    completions.insert(0, completion_record)
     extra = dict(_as_dict(member.extra_data))
     extra["workout_completions"] = completions[:200]
     member.extra_data = snapshot_today(extra, _now())
     member.updated_by = current_user.id
+    apply_workout_completion_to_nutrition(
+        db,
+        member,
+        calories_burned=recorded_calories,
+        gym=gym,
+        completed_at=_now(),
+        actor_id=current_user.id,
+        commit=False,
+    )
     db.commit()
     db.refresh(member)
-    return _workout_response(plan, member)
+
+    if is_default_completion:
+        refreshed_plan, refreshed_plans = find_default_workout_by_id(
+            plan_id=plan_id,
+            member=member,
+            gym=gym,
+            today=today,
+            tz=gym_tz,
+            trainer_plans=trainer_plans,
+            db=db,
+        )
+        return _workout_response(refreshed_plan or plan, member, gym=gym, all_plans=refreshed_plans)
+
+    refreshed_effective = _resolve_effective_workout_plans(trainer_plans, member, gym, db=db)
+    return _workout_response(plan, member, gym=gym, all_plans=refreshed_effective)
 
 
 @router.get("/meals", response_model=list[MemberMealPlanRead])
 def get_member_meals(
+    target_date: date | None = Query(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_member),
 ) -> list[MemberMealPlanRead]:
     member = _get_current_member(db, current_user)
-    return [_meal_response(plan, member) for plan in _get_meal_plans(db, member)]
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    resolved_date = target_date or today
+    day_state = resolve_effective_meal_plans_for_date(
+        db=db,
+        member=member,
+        gym=gym,
+        db_diet_plans=_get_meal_plans(db, member),
+        trainer_workouts=_get_workout_plans(db, member, limit=100),
+        target_date=resolved_date,
+        tz=gym_tz,
+    )
+    return [_meal_response(plan, member, day_state=day_state, tz=gym_tz) for plan in day_state["effective_plans"]]
+
+
+@router.get("/nutrition/day", response_model=MemberNutritionDaySummary)
+def get_member_nutrition_day(
+    target_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> MemberNutritionDaySummary:
+    member = _get_current_member(db, current_user)
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    resolved_date = target_date or today
+    return _build_nutrition_day_summary(
+        db=db,
+        member=member,
+        gym=gym,
+        target_date=resolved_date,
+        today=today,
+        tz=gym_tz,
+    )
+
+
+@router.post("/nutrition/log", response_model=MemberNutritionDaySummary)
+def log_member_nutrition(
+    payload: MemberNutritionLogUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> MemberNutritionDaySummary:
+    member = _get_current_member(db, current_user, lock=True)
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    resolved_date = payload.target_date or today
+    diet_plans = _get_meal_plans(db, member)
+    trainer_workouts = _get_workout_plans(db, member, limit=100)
+
+    persist_daily_nutrition_update(
+        db=db,
+        member=member,
+        gym=gym,
+        db_diet_plans=diet_plans,
+        trainer_workouts=trainer_workouts,
+        target_date=resolved_date,
+        tz=gym_tz,
+        actor_id=current_user.id,
+        water_delta_ml=payload.water_delta_ml,
+        water_logged_ml=payload.water_logged_ml,
+        calories_delta_kcal=payload.calories_delta_kcal,
+        food_logged_kcal=payload.food_logged_kcal,
+        protein_delta_g=payload.protein_delta_g,
+        carbs_delta_g=payload.carbs_delta_g,
+        fat_delta_g=payload.fat_delta_g,
+        remove_food_id=payload.remove_food_id,
+        restore_foods=payload.restore_foods,
+        toggle_completed_food_id=payload.toggle_completed_food_id,
+        food_completed=payload.food_completed,
+        delete_completed_food_id=payload.delete_completed_food_id,
+        split_food=payload.split_food.model_dump() if payload.split_food is not None else None,
+        unsplit_food_id=payload.unsplit_food_id,
+    )
+    db.commit()
+    db.refresh(member)
+    return _build_nutrition_day_summary(
+        db=db,
+        member=member,
+        gym=gym,
+        target_date=resolved_date,
+        today=today,
+        tz=gym_tz,
+        db_diet_plans=diet_plans,
+        trainer_workouts=trainer_workouts,
+    )
+
+
+@router.get("/nutrition/default-catalog", response_model=DefaultMealCatalogRead)
+def get_member_default_meal_catalog(
+    target_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> DefaultMealCatalogRead:
+    member = _get_current_member(db, current_user)
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    today = gym_local_today(gym) if gym is not None else _today()
+    return DefaultMealCatalogRead(
+        **serialize_default_meal_catalog(
+            member=member,
+            gym=gym,
+            target_date=target_date or today,
+        )
+    )
+
+
+@router.post("/nutrition/generate-from-workout", response_model=MemberMealPlanRead, status_code=status.HTTP_201_CREATED)
+def generate_member_meal_plan_from_workout(
+    payload: MemberGenerateMealPlanRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> MemberMealPlanRead:
+    member = _get_current_member(db, current_user)
+    if payload.workout_key and payload.workout_key.strip().lower() not in DEFAULT_WORKOUT_MEAL_PLANS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unsupported workout_key for default meal plan generation.",
+        )
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    resolved_date = payload.target_date or today
+    trainer_workouts = _get_workout_plans(db, member, limit=100)
+
+    plan = generate_workout_based_diet_plan(
+        db=db,
+        member=member,
+        gym=gym,
+        trainer_workouts=trainer_workouts,
+        workout_key=payload.workout_key,
+        target_date=resolved_date,
+        actor_id=current_user.id,
+        as_personal_plan=True,
+        custom_title=payload.title,
+        calories_override=payload.calories_per_day,
+        commit=True,
+    )
+    day_state = resolve_effective_meal_plans_for_date(
+        db=db,
+        member=member,
+        gym=gym,
+        db_diet_plans=_get_meal_plans(db, member),
+        trainer_workouts=trainer_workouts,
+        target_date=resolved_date,
+        tz=gym_tz,
+    )
+    return _meal_response(plan, member, day_state=day_state, tz=gym_tz)
 
 
 @router.post("/meals", response_model=MemberMealPlanRead, status_code=status.HTTP_201_CREATED)
@@ -930,7 +1724,19 @@ def create_member_meal_plan(
     db.add(plan)
     db.commit()
     db.refresh(plan)
-    return _meal_response(plan, member)
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    day_state = resolve_effective_meal_plans_for_date(
+        db=db,
+        member=member,
+        gym=gym,
+        db_diet_plans=_get_meal_plans(db, member),
+        trainer_workouts=_get_workout_plans(db, member, limit=100),
+        target_date=today,
+        tz=gym_tz,
+    )
+    return _meal_response(plan, member, day_state=day_state, tz=gym_tz)
 
 
 @router.post("/meals/{plan_id}/complete", response_model=MemberMealPlanRead)
@@ -940,7 +1746,89 @@ def complete_member_meal(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_member),
 ) -> MemberMealPlanRead:
-    member = _get_current_member(db, current_user)
+    member = _get_current_member(db, current_user, lock=True)
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    resolved_date = (payload.target_date if payload and payload.target_date else None) or today
+
+    plan: Any = db.scalar(
+        select(DietPlan).where(
+            DietPlan.id == plan_id,
+            DietPlan.gym_id == member.gym_id,
+            DietPlan.member_id == member.id,
+            DietPlan.is_active.is_(True),
+        )
+    )
+    diet_plans = _get_meal_plans(db, member)
+    trainer_workouts = _get_workout_plans(db, member, limit=100)
+    day_state = resolve_effective_meal_plans_for_date(
+        db=db,
+        member=member,
+        gym=gym,
+        db_diet_plans=diet_plans,
+        trainer_workouts=trainer_workouts,
+        target_date=resolved_date,
+        tz=gym_tz,
+    )
+    if plan is None:
+        # Also allow completing today's / target_date's PulseFit default workout-matched meal plan
+        plan = next((item for item in day_state["effective_plans"] if item.id == plan_id), None)
+    if plan is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meal plan was not found.")
+
+    extra = _as_dict(member.extra_data)
+    completions = _as_list(extra.get("meal_completions"))
+    already_completed = meal_completed_on_date(completions, plan.id, resolved_date, tz=gym_tz)
+    if not already_completed:
+        completions.insert(
+            0,
+            {
+                "meal_plan_uuid": str(plan.id),
+                "meal_plan_name": plan.title,
+                "completed_at": _now().isoformat(),
+                "completed_date": resolved_date.isoformat(),
+                "status": "completed",
+                "is_default_plan": bool(getattr(plan, "is_default_plan", False)),
+                "notes": payload.notes if payload else None,
+                "water_ml": payload.water_ml if payload else None,
+                "extra_meal": payload.extra_meal if payload else None,
+            },
+        )
+        _set_member_extra(member, "meal_completions", completions[:200])
+
+    # Sync water_ml (if supplied) and completed meal calories/macros into DailyMemberLog + extra_data
+    refreshed_state = persist_daily_nutrition_update(
+        db=db,
+        member=member,
+        gym=gym,
+        db_diet_plans=diet_plans,
+        trainer_workouts=trainer_workouts,
+        target_date=resolved_date,
+        tz=gym_tz,
+        actor_id=current_user.id,
+        water_logged_ml=payload.water_ml if (payload is not None and payload.water_ml is not None) else None,
+    )
+    member.updated_by = current_user.id
+    db.commit()
+    db.refresh(member)
+    return _meal_response(plan, member, day_state=refreshed_state, tz=gym_tz)
+
+
+@router.delete("/meals/{plan_id}", response_model=MemberNutritionDaySummary)
+def delete_member_meal_plan(
+    plan_id: UUID,
+    target_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> MemberNutritionDaySummary:
+    """Allow a member to delete their personal meal plan or remove/dismiss the PulseFit default meal plan for a date."""
+    member = _get_current_member(db, current_user, lock=True)
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    resolved_date = target_date or today
+
     plan = db.scalar(
         select(DietPlan).where(
             DietPlan.id == plan_id,
@@ -949,27 +1837,279 @@ def complete_member_meal(
             DietPlan.is_active.is_(True),
         )
     )
-    if plan is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meal plan was not found.")
+    if plan is not None:
+        if not can_member_delete_diet_plan(plan, member):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Trainer-assigned meal plans cannot be deleted by members.",
+            )
+        plan.is_active = False
+        plan.updated_by = current_user.id
+        db.commit()
+    elif plan_id == default_meal_uuid(member.id, resolved_date):
+        set_default_meal_plan_dismissed(
+            member,
+            resolved_date,
+            dismissed=True,
+            actor_id=current_user.id,
+        )
+        db.commit()
+        db.refresh(member)
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Meal plan was not found.",
+        )
+
+    return _build_nutrition_day_summary(
+        db=db,
+        member=member,
+        gym=gym,
+        target_date=resolved_date,
+        today=today,
+        tz=gym_tz,
+    )
+
+
+@router.delete("/meals/{plan_id}/completed", response_model=MemberNutritionDaySummary)
+def delete_completed_member_meal(
+    plan_id: UUID,
+    target_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> MemberNutritionDaySummary:
+    """Delete a completed meal plan from `target_date`'s Completed Meals list and recalculate daily kcal."""
+    member = _get_current_member(db, current_user, lock=True)
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    resolved_date = target_date or today
+
     extra = _as_dict(member.extra_data)
     completions = _as_list(extra.get("meal_completions"))
-    completions.insert(
-        0,
-        {
-            "meal_plan_uuid": str(plan.id),
-            "meal_plan_name": plan.title,
-            "completed_at": _now().isoformat(),
-            "status": "completed",
-            "notes": payload.notes if payload else None,
-            "water_ml": payload.water_ml if payload else None,
-            "extra_meal": payload.extra_meal if payload else None,
-        },
+    filtered = remove_meal_completion_on_date(completions, plan_id, resolved_date, tz=gym_tz)
+    _set_member_extra(member, "meal_completions", filtered[:200])
+
+    plan = db.scalar(
+        select(DietPlan).where(
+            DietPlan.id == plan_id,
+            DietPlan.gym_id == member.gym_id,
+            DietPlan.member_id == member.id,
+            DietPlan.is_active.is_(True),
+        )
     )
-    _set_member_extra(member, "meal_completions", completions[:200])
+    if plan is not None and can_member_delete_diet_plan(plan, member):
+        plan.is_active = False
+        plan.updated_by = current_user.id
+    elif plan_id == default_meal_uuid(member.id, resolved_date):
+        set_default_meal_plan_dismissed(
+            member,
+            resolved_date,
+            dismissed=True,
+            actor_id=current_user.id,
+        )
+
+    diet_plans = _get_meal_plans(db, member)
+    trainer_workouts = _get_workout_plans(db, member, limit=100)
+    persist_daily_nutrition_update(
+        db=db,
+        member=member,
+        gym=gym,
+        db_diet_plans=diet_plans,
+        trainer_workouts=trainer_workouts,
+        target_date=resolved_date,
+        tz=gym_tz,
+        actor_id=current_user.id,
+    )
     member.updated_by = current_user.id
     db.commit()
     db.refresh(member)
-    return _meal_response(plan, member)
+    return _build_nutrition_day_summary(
+        db=db,
+        member=member,
+        gym=gym,
+        target_date=resolved_date,
+        today=today,
+        tz=gym_tz,
+        db_diet_plans=diet_plans,
+        trainer_workouts=trainer_workouts,
+    )
+
+
+@router.post("/meals/default/restore", response_model=MemberNutritionDaySummary)
+def restore_member_default_meal_plan(
+    target_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> MemberNutritionDaySummary:
+    """Restore a previously dismissed PulseFit default meal plan (and its food items) for `target_date`."""
+    member = _get_current_member(db, current_user, lock=True)
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    resolved_date = target_date or today
+
+    set_default_meal_plan_dismissed(
+        member,
+        resolved_date,
+        dismissed=False,
+        actor_id=current_user.id,
+    )
+    db.commit()
+    db.refresh(member)
+    return _build_nutrition_day_summary(
+        db=db,
+        member=member,
+        gym=gym,
+        target_date=resolved_date,
+        today=today,
+        tz=gym_tz,
+    )
+
+
+@router.get("/nutrition/reminder-settings", response_model=NutritionReminderSettingsRead)
+def get_member_nutrition_reminder_settings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> NutritionReminderSettingsRead:
+    member = _get_current_member(db, current_user)
+    return NutritionReminderSettingsRead(**get_member_reminder_settings(member))
+
+
+@router.put("/nutrition/reminder-settings", response_model=NutritionReminderSettingsRead)
+def update_member_nutrition_reminder_settings(
+    payload: NutritionReminderSettingsUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> NutritionReminderSettingsRead:
+    member = _get_current_member(db, current_user, lock=True)
+    updated = save_member_reminder_settings(
+        member,
+        payload.model_dump(exclude_unset=True),
+        actor_id=current_user.id,
+    )
+    db.commit()
+    db.refresh(member)
+    return NutritionReminderSettingsRead(**updated)
+
+
+@router.post("/nutrition/reminder-sound", response_model=NutritionReminderSettingsRead)
+def upload_member_nutrition_reminder_sound(
+    payload: ReminderSoundUploadRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> NutritionReminderSettingsRead:
+    member = _get_current_member(db, current_user, lock=True)
+    try:
+        updated = validate_and_store_custom_alarm_sound(
+            member,
+            filename=payload.filename,
+            content_base64=payload.content_base64,
+            mime_type=payload.mime_type,
+            actor_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    db.commit()
+    db.refresh(member)
+    return NutritionReminderSettingsRead(**updated)
+
+
+@router.get("/nutrition/reminder-sound/{sound_id}")
+def get_member_nutrition_reminder_sound(
+    sound_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> Response:
+    member = _get_current_member(db, current_user)
+    loaded = read_custom_alarm_sound(member, sound_id)
+    if loaded is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alarm sound was not found.")
+    audio_bytes, mime_type, filename = loaded
+    return Response(
+        content=audio_bytes,
+        media_type=mime_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
+
+
+@router.delete("/nutrition/reminder-sound", response_model=NutritionReminderSettingsRead)
+def remove_member_nutrition_reminder_sound(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> NutritionReminderSettingsRead:
+    member = _get_current_member(db, current_user, lock=True)
+    updated = delete_custom_alarm_sound(member, actor_id=current_user.id)
+    db.commit()
+    db.refresh(member)
+    return NutritionReminderSettingsRead(**updated)
+
+
+@router.post("/nutrition/reminders/check-due", response_model=DueRemindersCheckResponse)
+def check_due_member_nutrition_reminders(
+    target_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> DueRemindersCheckResponse:
+    """Evaluate due/missed incomplete meal & water reminders and record deduplicated bell notifications."""
+    member = _get_current_member(db, current_user, lock=True)
+    gym = db.scalar(select(Gym).where(Gym.id == member.gym_id, Gym.is_active.is_(True)))
+    gym_tz = resolve_gym_tz(gym)
+    today = gym_local_today(gym) if gym is not None else _today()
+    resolved_date = target_date or today
+    diet_plans = _get_meal_plans(db, member)
+    trainer_workouts = _get_workout_plans(db, member, limit=100)
+    day_state = resolve_effective_meal_plans_for_date(
+        db=db,
+        member=member,
+        gym=gym,
+        db_diet_plans=diet_plans,
+        trainer_workouts=trainer_workouts,
+        target_date=resolved_date,
+        tz=gym_tz,
+    )
+    due_slots = evaluate_due_nutrition_reminders(
+        member=member,
+        daily_schedule=list(day_state.get("daily_schedule") or []),
+        target_date=resolved_date,
+    )
+    created_count = 0
+    if due_slots:
+        for slot in due_slots:
+            kind_label = "Meal" if slot["kind"] == "meal" else "Water"
+            mode_label = "Alarm" if slot["reminder_mode"] == "alarm" else "Reminder"
+            notif = Notification(
+                gym_id=member.gym_id,
+                user_id=current_user.id,
+                title=f"{kind_label} {mode_label} ({slot['time']})",
+                body=f"{slot['title']} — {slot['subtitle']} is still pending today.",
+                channel="in_app",
+                payload={
+                    "type": "nutrition_reminder",
+                    "category": "nutrition_reminder",
+                    "route": "MemberMealPlan",
+                    "slot_id": slot["slot_id"],
+                    "kind": slot["kind"],
+                    "reminder_mode": slot["reminder_mode"],
+                    "date": resolved_date.isoformat(),
+                },
+                created_by=current_user.id,
+                updated_by=current_user.id,
+            )
+            db.add(notif)
+            created_count += 1
+        member.updated_by = current_user.id
+        db.commit()
+        db.refresh(member)
+
+    return DueRemindersCheckResponse(
+        date=resolved_date,
+        due_reminders=[DailyScheduleSlotRead(**s) for s in due_slots],
+        notifications_created=created_count,
+    )
 
 
 @router.get("/progress", response_model=list[MemberProgressLogRead])
@@ -1155,7 +2295,7 @@ def get_member_trainer(
         specialization=trainer.specialties or [role, *clean_qualifications],
         schedule=weekly_schedule,
         assigned_workout_plans=[plan.title for plan in workouts],
-        assigned_meal_plans=[plan.title for plan in meals],
+        assigned_meal_plans=[plan.title for plan in meals if _is_trainer_assigned_diet_plan(plan, member)],
         trainer_notes=trainer_extra.get("notes") or trainer.bio,
         average_rating=average_rating,
         total_reviews=total_reviews,
@@ -1444,6 +2584,7 @@ def _sync_member_notifications(db: Session, current_user: User) -> None:
             added = True
         if added:
             db.commit()
+        sync_member_expiry_notification_for_member(db, member, gym=gym, commit=True)
     except Exception:
         if hasattr(db, "rollback"):
             db.rollback()
@@ -1513,6 +2654,40 @@ def clear_all_member_notifications(
         item.updated_by = current_user.id
     db.commit()
     return {"status": "cleared", "cleared_count": len(items)}
+
+
+@router.post("/notifications/delete-selected")
+def delete_selected_member_notifications(
+    payload: dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> dict[str, Any]:
+    from app.schemas.notifications import NotificationBulkDeleteRequest
+
+    parsed = NotificationBulkDeleteRequest.model_validate(payload)
+    unique_ids = list(dict.fromkeys(parsed.notification_ids))
+    now = _now()
+    items = db.scalars(
+        select(Notification).where(
+            Notification.id.in_(unique_ids),
+            Notification.gym_id == current_user.gym_id,
+            Notification.user_id == current_user.id,
+            Notification.is_active.is_(True),
+        )
+    ).all()
+    deleted_ids: list[str] = []
+    for item in items:
+        item.is_active = False
+        item.read_at = item.read_at or now
+        item.payload = {**_as_dict(item.payload), "push_pending": False}
+        item.updated_by = current_user.id
+        deleted_ids.append(str(item.id))
+    db.commit()
+    return {
+        "status": "deleted",
+        "deleted_count": len(deleted_ids),
+        "deleted_ids": deleted_ids,
+    }
 
 
 @router.delete("/notifications/{notification_id}")
@@ -1672,10 +2847,16 @@ def get_member_gamification(
     workout_plans = _get_workout_plans(db, member)
     completed_workouts = 0
     for wp in workout_plans:
-        extra = _as_dict(wp.extra_data)
+        extra = _as_dict(getattr(wp, "extra_data", None))
         count = int(extra.get("completed_workouts") or 0)
-        status_count = 1 if wp.completion_status == "completed" else 0
+        status_count = 1 if getattr(wp, "completion_status", None) == "completed" else 0
         completed_workouts += max(count, status_count)
+    logged_workout_completions = sum(
+        1
+        for item in _as_list(_as_dict(member.extra_data).get("workout_completions"))
+        if isinstance(item, dict) and str(item.get("status") or "completed").lower() == "completed"
+    )
+    completed_workouts = max(completed_workouts, logged_workout_completions)
 
     activity_days = [item for item in _as_list(_as_dict(member.extra_data).get("activity_history")) if isinstance(item, dict)]
     total_calories = sum(int(item.get("calories_completed") or 0) for item in activity_days)
@@ -1870,10 +3051,16 @@ def redeem_member_perk(
     workout_plans = _get_workout_plans(db, member)
     completed_workouts = 0
     for wp in workout_plans:
-        extra = _as_dict(wp.extra_data)
+        extra = _as_dict(getattr(wp, "extra_data", None))
         count = int(extra.get("completed_workouts") or 0)
-        status_count = 1 if wp.completion_status == "completed" else 0
+        status_count = 1 if getattr(wp, "completion_status", None) == "completed" else 0
         completed_workouts += max(count, status_count)
+    logged_workout_completions = sum(
+        1
+        for item in _as_list(_as_dict(member.extra_data).get("workout_completions"))
+        if isinstance(item, dict) and str(item.get("status") or "completed").lower() == "completed"
+    )
+    completed_workouts = max(completed_workouts, logged_workout_completions)
     str_done = completed_workouts >= 12
 
     gamification_data = _as_dict(_as_dict(member.extra_data).get("gamification"))
@@ -1964,10 +3151,15 @@ def get_member_activity(
     days = set(_as_dict(extra.get("daily_activity")).keys())
     days.add(today.isoformat())
     ordered = sorted(days, reverse=True)
+    weekly, monthly, streaks = compute_activity_aggregates(extra, utc_offset_minutes, today)
     return MemberActivityHistory(
         today=activity_day(extra, today, utc_offset_minutes, today),
         items=[activity_day(extra, date.fromisoformat(key), utc_offset_minutes, today) for key in ordered[offset:offset + limit]],
         total=len(ordered),
+        goals=get_activity_goal_settings(extra),
+        weekly_summary=weekly,
+        monthly_summary=monthly,
+        streaks=streaks,
     )
 
 
@@ -1986,7 +3178,102 @@ def sync_member_activity(
     today = now.astimezone(timezone(timedelta(minutes=payload.utc_offset_minutes))).date()
     if payload.activity_date > today:
         raise HTTPException(status_code=422, detail="Future activity cannot be recorded.")
-    member.extra_data, result = merge_activity(_as_dict(member.extra_data), payload, now)
+    updated_extra, result = merge_activity(_as_dict(member.extra_data), payload, now)
+    if payload.activity_date == today:
+        updated_extra, achieved = check_goal_achievement_notifications(updated_extra, result)
+        for category, title, body in achieved:
+            db.add(
+                Notification(
+                    gym_id=member.gym_id,
+                    user_id=current_user.id,
+                    title=title,
+                    body=body,
+                    channel="in_app",
+                    payload={
+                        "category": category,
+                        "activity_date": today.isoformat(),
+                        "route": "MemberHome",
+                    },
+                    created_by=current_user.id,
+                    updated_by=current_user.id,
+                )
+            )
+    member.extra_data = updated_extra
     member.updated_by = current_user.id
     db.commit()
     return result
+
+
+@router.get("/activity/goals", response_model=ActivityGoalSettings)
+def get_member_activity_goals(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> ActivityGoalSettings:
+    member = _get_current_member(db, current_user)
+    return get_activity_goal_settings(_as_dict(member.extra_data))
+
+
+@router.put("/activity/goals", response_model=ActivityGoalSettings)
+def update_member_activity_goals(
+    payload: ActivityGoalSettingsUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> ActivityGoalSettings:
+    member = _get_current_member(db, current_user, lock=True)
+    updated_extra, goals = update_activity_goal_settings(_as_dict(member.extra_data), payload, _now())
+    member.extra_data = updated_extra
+    member.updated_by = current_user.id
+    db.commit()
+    return goals
+
+
+@router.get("/health-settings", response_model=MemberHealthSettings)
+def get_health_settings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> MemberHealthSettings:
+    member = _get_current_member(db, current_user)
+    return get_member_health_settings(_as_dict(member.extra_data))
+
+
+@router.put("/health-settings", response_model=MemberHealthSettings)
+def put_health_settings(
+    payload: MemberHealthSettingsUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> MemberHealthSettings:
+    member = _get_current_member(db, current_user, lock=True)
+    updated_extra, settings = update_member_health_settings(_as_dict(member.extra_data), payload, _now())
+    member.extra_data = updated_extra
+    member.updated_by = current_user.id
+    db.commit()
+    return settings
+
+
+@router.delete("/activity/sources/{source_id}", response_model=MemberHealthSettings)
+def delete_activity_source(
+    source_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> MemberHealthSettings:
+    if source_id not in {"health_kit", "health_connect", "device_pedometer", "gps_location"}:
+        raise HTTPException(status_code=422, detail="Unsupported fitness data source.")
+    member = _get_current_member(db, current_user, lock=True)
+    updated_extra, settings = disconnect_activity_source(_as_dict(member.extra_data), source_id, _now())
+    member.extra_data = updated_extra
+    member.updated_by = current_user.id
+    db.commit()
+    return settings
+
+
+@router.delete("/activity/history")
+def delete_member_activity_history(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_member),
+) -> dict[str, Any]:
+    member = _get_current_member(db, current_user, lock=True)
+    updated_extra, deleted_days = clear_activity_history(_as_dict(member.extra_data))
+    member.extra_data = updated_extra
+    member.updated_by = current_user.id
+    db.commit()
+    return {"status": "deleted", "deleted_days": deleted_days}

@@ -1,36 +1,60 @@
 import logging
+import secrets
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.dependencies.permissions import require_super_admin
+from app.dependencies.permissions import require_permission, require_super_admin
+from app.middleware.runtime_metrics import collect_full_telemetry, render_prometheus_metrics
 from app.models.audit import AuditLog
-from app.models.billing import Subscription
-from app.models.enums import RoleName
+from app.models.billing import Payment, Subscription
+from app.models.enums import GymStatus, PermissionCode, RoleName
+from app.models.existing_member_claim import ExistingMemberClaim
 from app.models.gym import Gym
+from app.models.gym_feedback import GymFeedback
 from app.models.gym_inquiry import GymInquiry
 from app.models.invitation import Invitation
 from app.models.login_event import LoginEvent
 from app.models.member import Member
+from app.models.member_inquiry import MemberInquiry
+from app.models.notification import Notification
 from app.models.platform_plan import PlatformPlan
+from app.models.platform_setting import PlatformSetting
 from app.models.trainer import Trainer
+from app.models.trainer_feedback import TrainerFeedback
 from app.models.user import User
 from app.schemas.developer_portal import (
+    AuditLogRead,
+    DeletionRequestRead,
+    DeletionRequestReviewPayload,
     DeveloperGymRead,
+    GymHealthSummaryRead,
     GymInquiryCreate,
     GymInquiryRead,
     GymInquiryUpdate,
+    GymInvoiceCreate,
+    GymInvoiceUpdate,
     GymSubscriptionRead,
     GymSubscriptionUpdate,
     LoginEventRead,
+    PlatformReviewRead,
+    PlatformSettingsPayload,
+    PlatformSettingsRead,
+    ReviewModerationPayload,
+    SuperAdminSupportTicketRead,
+    SupportTicketAdminUpdate,
 )
+from app.schemas.gym import GymInvoiceRead
 from app.schemas.invitation import InvitationCreateRequest, InvitationCreated
 from app.services import invitations as invitation_service
+from app.services.captcha import verify_turnstile_token
+from app.services.gym_access import is_subscription_expired_snapshot
 from app.services.platform_notifications import enqueue_gym_enquiry_notifications
 
 router = APIRouter(tags=["developer-portal"])
@@ -64,9 +88,43 @@ def _audit(db: Session, actor: User, action: str, resource_type: str, resource_i
     ))
 
 
+def _synthetic_gym_inquiry_read(payload: GymInquiryCreate, email: str) -> GymInquiryRead:
+    now = datetime.now(UTC)
+    return GymInquiryRead(
+        id=uuid4(),
+        full_name=payload.full_name,
+        email=email,
+        phone=payload.phone,
+        gym_name=payload.gym_name,
+        active_members_range=payload.active_members_range,
+        interested_plan_id=payload.interested_plan_id,
+        interested_plan_name=None,
+        status="new",
+        invitation_id=None,
+        gym_id=None,
+        notes=None,
+        source=payload.source,
+        created_at=now,
+        updated_at=now,
+    )
+
+
 @router.post("/gym-inquiries", response_model=GymInquiryRead, status_code=201)
-def create_gym_inquiry(payload: GymInquiryCreate, db: Session = Depends(get_db)) -> GymInquiryRead:
+def create_gym_inquiry(
+    payload: GymInquiryCreate,
+    db: Session = Depends(get_db),
+    request: Request = None,
+) -> GymInquiryRead:
     email = str(payload.email).lower()
+    if payload.company and payload.company.strip():
+        return _synthetic_gym_inquiry_read(payload, email)
+
+    remote_ip = (
+        getattr(request.state, "client_ip", None)
+        or (request.client.host if request and request.client else None)
+    ) if request is not None else None
+    verify_turnstile_token(payload.captcha_token, remote_ip)
+
     phone_digits = payload.phone.lstrip("+")
     duplicate_inquiry = db.scalar(select(GymInquiry.id).where(or_(
         func.lower(GymInquiry.email) == email,
@@ -81,10 +139,8 @@ def create_gym_inquiry(payload: GymInquiryCreate, db: Session = Depends(get_db))
         func.regexp_replace(Gym.phone, "[^0-9]", "", "g") == phone_digits,
     )))
     if duplicate_inquiry or duplicate_user or duplicate_gym:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="A gym or gym inquiry already exists with this email or mobile number.",
-        )
+        # Return a neutral synthetic response without saving so public callers cannot enumerate existing accounts.
+        return _synthetic_gym_inquiry_read(payload, email)
     if payload.interested_plan_id:
         plan = db.scalar(select(PlatformPlan).where(
             PlatformPlan.id == payload.interested_plan_id, PlatformPlan.is_active.is_(True)
@@ -113,10 +169,7 @@ def create_gym_inquiry(payload: GymInquiryCreate, db: Session = Depends(get_db))
         if getattr(exc.orig, "sqlstate", None) == "23505" and constraint in {
             "ix_gym_inquiries_email", "ix_gym_inquiries_phone",
         }:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="A gym or gym inquiry already exists with this email or mobile number.",
-            ) from None
+            return _synthetic_gym_inquiry_read(payload, email)
         logger.exception("Gym enquiry could not be saved")
         raise HTTPException(status_code=503, detail="We could not save your enquiry right now. Please try again shortly.") from None
     db.refresh(inquiry)
@@ -153,6 +206,45 @@ def list_login_events(
 ) -> list[LoginEvent]:
     statement = select(LoginEvent).order_by(LoginEvent.created_at.desc()).limit(min(max(limit, 1), 500))
     return list(db.scalars(statement).all())
+
+
+@router.get("/developer/audit-logs", response_model=list[AuditLogRead])
+def list_audit_logs(
+    limit: int = Query(default=100, ge=1, le=500),
+    action: str | None = Query(default=None, max_length=120),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_super_admin),
+) -> list[AuditLogRead]:
+    statement = select(AuditLog).order_by(AuditLog.created_at.desc())
+    if action and action.strip():
+        statement = statement.where(AuditLog.action.ilike(f"%{action.strip()}%"))
+    logs = list(db.scalars(statement.limit(min(max(limit, 1), 500))).all())
+    actor_ids = {log.actor_user_id for log in logs if log.actor_user_id}
+    gym_ids = {log.gym_id for log in logs if log.gym_id}
+    actors = {
+        user.id: user
+        for user in db.scalars(select(User).where(User.id.in_(actor_ids))).all()
+    } if actor_ids else {}
+    gyms = {
+        gym.id: gym.name
+        for gym in db.scalars(select(Gym).where(Gym.id.in_(gym_ids))).all()
+    } if gym_ids else {}
+    return [
+        AuditLogRead(
+            id=log.id,
+            gym_id=log.gym_id,
+            gym_name=gyms.get(log.gym_id) if log.gym_id else None,
+            actor_user_id=log.actor_user_id,
+            actor_email=actors[log.actor_user_id].email if log.actor_user_id in actors else None,
+            actor_name=actors[log.actor_user_id].full_name if log.actor_user_id in actors else None,
+            action=log.action,
+            resource_type=log.resource_type,
+            resource_id=log.resource_id,
+            extra_data=log.extra_data or {},
+            created_at=log.created_at,
+        )
+        for log in logs
+    ]
 
 
 @router.patch("/developer/inquiries/{inquiry_id}", response_model=GymInquiryRead)
@@ -258,6 +350,22 @@ def _gym_reads(db: Session, gyms: list[Gym]) -> list[DeveloperGymRead]:
         item.gym_id: item
         for item in db.scalars(select(Subscription).where(Subscription.gym_id.in_(gym_ids))).all()
     }
+    synced_expired = False
+    for gym in gyms:
+        if not gym.is_active or gym.status != GymStatus.ACTIVE.value:
+            continue
+        sub = subscriptions.get(gym.id)
+        is_expired, reason = is_subscription_expired_snapshot(
+            gym.settings,
+            sub.status if sub else None,
+            sub.current_period_ends_at if sub else None,
+        )
+        if is_expired:
+            gym.status = GymStatus.SUSPENDED.value
+            gym.settings = {**(gym.settings or {}), "suspension_reason": reason or "platform_expired"}
+            synced_expired = True
+    if synced_expired and hasattr(db, "commit"):
+        db.commit()
     plan_ids = {item.platform_plan_id for item in subscriptions.values() if item.platform_plan_id}
     plans = {
         item.id: item
@@ -338,6 +446,35 @@ def set_gym_subscription(
     if payload.status == "trialing":
         subscription.trial_started_at = now
         subscription.current_period_ends_at = now + timedelta(days=plan.trial_days)
+    elif payload.status == "active":
+        period_end = subscription.current_period_ends_at
+        if period_end is not None and period_end.tzinfo is None:
+            period_end = period_end.replace(tzinfo=UTC)
+        if period_end is None or period_end <= now:
+            billing_days = 365 if getattr(plan, "billing_period", "month") == "year" else 30
+            subscription.current_period_ends_at = now + timedelta(days=billing_days)
+
+    if payload.status in {"expired", "cancelled", "past_due"}:
+        reason = "platform_unpaid" if payload.status == "past_due" else "platform_expired"
+        if gym.is_active and gym.status == GymStatus.ACTIVE.value:
+            gym.status = GymStatus.SUSPENDED.value
+        cleaned = {
+            k: v
+            for k, v in (gym.settings or {}).items()
+            if not k.startswith("payment_grace_")
+        }
+        gym.settings = {**cleaned, "suspension_reason": reason}
+        gym.updated_by = actor.id
+    elif payload.status in {"active", "trialing"} and gym.is_active and gym.status == GymStatus.SUSPENDED.value:
+        current_reason = (gym.settings or {}).get("suspension_reason")
+        if current_reason in {"platform_expired", "platform_unpaid"}:
+            gym.status = GymStatus.ACTIVE.value
+            gym.settings = {
+                k: v
+                for k, v in (gym.settings or {}).items()
+                if k not in {"suspension_reason", "platform_renewal_request"} and not k.startswith("payment_grace_")
+            }
+            gym.updated_by = actor.id
     db.flush()
     _audit(db, actor, "gym_subscription.updated", "subscription", subscription.id, {
         "gym_id": gym.id, "plan": plan.slug, "status": payload.status,
@@ -345,3 +482,713 @@ def set_gym_subscription(
     db.commit()
     db.refresh(subscription)
     return _subscription_read(subscription, plan)
+
+
+def _parse_dt(value: object, fallback: datetime | None = None) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return fallback
+    return fallback
+
+
+def _notify_gym_owners(
+    db: Session,
+    gym: Gym,
+    actor: User,
+    *,
+    title: str,
+    body: str,
+    category: str,
+    route: str | None = None,
+    resource_id: str | None = None,
+    important: bool = False,
+) -> None:
+    owners = list(
+        db.scalars(
+            select(User).where(
+                User.gym_id == gym.id,
+                User.role == RoleName.GYM_OWNER.value,
+                User.is_active.is_(True),
+            )
+        ).all()
+    )
+    for owner in owners:
+        db.add(
+            Notification(
+                gym_id=gym.id,
+                user_id=owner.id,
+                title=title[:180],
+                body=body[:1200],
+                channel="in_app",
+                payload={
+                    "category": category,
+                    "route": route,
+                    "resource_id": resource_id,
+                    "important": important,
+                    "push_pending": True,
+                },
+                created_by=actor.id,
+                updated_by=actor.id,
+            )
+        )
+
+
+def _owner_map_for_gyms(db: Session, gym_ids: list[UUID]) -> dict[UUID, User]:
+    if not gym_ids:
+        return {}
+    rows = list(
+        db.scalars(
+            select(User)
+            .where(
+                User.gym_id.in_(gym_ids),
+                User.role == RoleName.GYM_OWNER.value,
+                User.is_active.is_(True),
+            )
+            .order_by(User.created_at.asc())
+        ).all()
+    )
+    owners: dict[UUID, User] = {}
+    for owner in rows:
+        owners.setdefault(owner.gym_id, owner)
+    return owners
+
+
+@router.get("/developer/gyms/{gym_id}/health", response_model=GymHealthSummaryRead)
+def get_gym_health_summary(
+    gym_id: UUID,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_super_admin),
+) -> GymHealthSummaryRead:
+    gym = db.scalar(select(Gym).where(Gym.id == gym_id))
+    if gym is None:
+        raise HTTPException(status_code=404, detail="Gym was not found.")
+    settings = gym.settings or {}
+    qr_cfg = settings.get("membership_payment_qr") if isinstance(settings.get("membership_payment_qr"), dict) else {}
+
+    pending_qr_reviews = int(
+        db.scalar(
+            select(func.count(Payment.id)).where(
+                Payment.gym_id == gym_id,
+                Payment.is_active.is_(True),
+                Payment.method == "manual_qr",
+                Payment.status == "pending",
+            )
+        )
+        or 0
+    )
+    pending_member_claims = int(
+        db.scalar(
+            select(func.count(ExistingMemberClaim.id)).where(
+                ExistingMemberClaim.gym_id == gym_id,
+                ExistingMemberClaim.status.in_(["pending_review", "clarification_requested"]),
+            )
+        )
+        or 0
+    )
+    open_member_inquiries = int(
+        db.scalar(
+            select(func.count(MemberInquiry.id)).where(
+                MemberInquiry.gym_id == gym_id,
+                MemberInquiry.is_active.is_(True),
+                MemberInquiry.status == "new",
+            )
+        )
+        or 0
+    )
+    raw_gym_tickets = settings.get("support_tickets", [])
+    open_gym_tickets = sum(
+        1
+        for item in (raw_gym_tickets if isinstance(raw_gym_tickets, list) else [])
+        if isinstance(item, dict) and str(item.get("status", "")).lower() not in {"resolved", "closed"}
+    )
+
+    members = list(
+        db.scalars(select(Member).where(Member.gym_id == gym_id, Member.is_active.is_(True))).all()
+    )
+    open_member_tickets = 0
+    for member in members:
+        extra = member.extra_data if isinstance(member.extra_data, dict) else {}
+        tickets = extra.get("support_tickets", [])
+        if isinstance(tickets, list):
+            open_member_tickets += sum(
+                1
+                for t in tickets
+                if isinstance(t, dict) and str(t.get("status", "open")).lower() not in {"resolved", "closed"}
+            )
+
+    feedback_rows = list(
+        db.scalars(
+            select(GymFeedback).where(GymFeedback.gym_id == gym_id, GymFeedback.is_active.is_(True))
+        ).all()
+    )
+    avg_rating = round(sum(row.rating for row in feedback_rows) / len(feedback_rows), 1) if feedback_rows else 0.0
+
+    deletion_req = settings.get("deletion_request") if isinstance(settings.get("deletion_request"), dict) else None
+    return GymHealthSummaryRead(
+        gym_id=gym.id,
+        verified=bool(settings.get("verified", False)),
+        trial_available=bool(settings.get("trial_available", False)),
+        qr_payments_enabled=bool(qr_cfg.get("enabled", False)),
+        qr_payee_name=qr_cfg.get("payee_name") or None,
+        pending_qr_reviews=pending_qr_reviews,
+        pending_member_claims=pending_member_claims,
+        open_member_inquiries=open_member_inquiries,
+        open_gym_support_tickets=open_gym_tickets,
+        open_member_support_tickets=open_member_tickets,
+        average_rating=avg_rating,
+        total_reviews=len(feedback_rows),
+        deletion_request=deletion_req,
+    )
+
+
+@router.get("/developer/support-tickets", response_model=list[SuperAdminSupportTicketRead])
+def list_platform_support_tickets(
+    status_filter: str | None = Query(default=None, alias="status"),
+    gym_id: UUID | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_super_admin),
+) -> list[SuperAdminSupportTicketRead]:
+    statement = select(Gym).order_by(Gym.created_at.desc())
+    if gym_id is not None:
+        statement = statement.where(Gym.id == gym_id)
+    gyms = list(db.scalars(statement).all())
+    owners = _owner_map_for_gyms(db, [gym.id for gym in gyms])
+
+    results: list[SuperAdminSupportTicketRead] = []
+    for gym in gyms:
+        raw_tickets = (gym.settings or {}).get("support_tickets", [])
+        if not isinstance(raw_tickets, list):
+            continue
+        owner = owners.get(gym.id)
+        for item in raw_tickets:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            ticket_status = str(item.get("status", "Pending"))
+            if status_filter and status_filter.lower() != "all" and ticket_status.lower() != status_filter.lower():
+                continue
+            results.append(
+                SuperAdminSupportTicketRead(
+                    id=str(item["id"]),
+                    gym_id=gym.id,
+                    gym_name=gym.name,
+                    owner_email=owner.email if owner else gym.email,
+                    category=str(item.get("category", "General")),
+                    summary=str(item.get("summary", "")),
+                    description=str(item.get("description", "")),
+                    status=ticket_status,
+                    admin_reply=item.get("admin_reply"),
+                    replied_at=_parse_dt(item.get("replied_at")),
+                    created_at=_parse_dt(item.get("created_at"), gym.created_at) or datetime.now(UTC),
+                )
+            )
+    results.sort(key=lambda row: row.created_at, reverse=True)
+    return results
+
+
+@router.patch("/developer/gyms/{gym_id}/support-tickets/{ticket_id}", response_model=SuperAdminSupportTicketRead)
+def update_gym_support_ticket(
+    gym_id: UUID,
+    ticket_id: str,
+    payload: SupportTicketAdminUpdate,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_super_admin),
+) -> SuperAdminSupportTicketRead:
+    gym = db.scalar(select(Gym).where(Gym.id == gym_id).with_for_update())
+    if gym is None:
+        raise HTTPException(status_code=404, detail="Gym was not found.")
+    settings = dict(gym.settings or {})
+    tickets = [dict(t) for t in settings.get("support_tickets", []) if isinstance(t, dict)]
+    target = next((t for t in tickets if str(t.get("id")) == ticket_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Support ticket was not found.")
+
+    now = datetime.now(UTC)
+    if payload.status is not None:
+        target["status"] = payload.status
+    if payload.admin_reply is not None:
+        target["admin_reply"] = payload.admin_reply.strip()
+        target["replied_at"] = now.isoformat()
+        target["replied_by"] = str(actor.id)
+
+    settings["support_tickets"] = tickets
+    gym.settings = settings
+    gym.updated_by = actor.id
+    _audit(
+        db,
+        actor,
+        "gym.support_ticket_updated",
+        "support_ticket",
+        gym.id,
+        {"gym_id": gym.id, "ticket_id": ticket_id, "status": target.get("status")},
+    )
+    _notify_gym_owners(
+        db,
+        gym,
+        actor,
+        title=f"Support ticket {ticket_id} updated",
+        body=(
+            f"Status: {target.get('status')}."
+            + (f" Reply: {target['admin_reply']}" if target.get("admin_reply") else "")
+        ),
+        category="support",
+        route="Settings",
+        resource_id=ticket_id,
+    )
+    db.commit()
+    db.refresh(gym)
+    owners = _owner_map_for_gyms(db, [gym.id])
+    owner = owners.get(gym.id)
+    return SuperAdminSupportTicketRead(
+        id=str(target["id"]),
+        gym_id=gym.id,
+        gym_name=gym.name,
+        owner_email=owner.email if owner else gym.email,
+        category=str(target.get("category", "General")),
+        summary=str(target.get("summary", "")),
+        description=str(target.get("description", "")),
+        status=str(target.get("status", "Pending")),
+        admin_reply=target.get("admin_reply"),
+        replied_at=_parse_dt(target.get("replied_at")),
+        created_at=_parse_dt(target.get("created_at"), gym.created_at) or now,
+    )
+
+
+@router.get("/developer/deletion-requests", response_model=list[DeletionRequestRead])
+def list_deletion_requests(
+    status_filter: str | None = Query(default=None, alias="status"),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_super_admin),
+) -> list[DeletionRequestRead]:
+    gyms = list(db.scalars(select(Gym).order_by(Gym.updated_at.desc())).all())
+    owners = _owner_map_for_gyms(db, [gym.id for gym in gyms])
+    results: list[DeletionRequestRead] = []
+    for gym in gyms:
+        req = (gym.settings or {}).get("deletion_request")
+        if not isinstance(req, dict):
+            continue
+        req_status = str(req.get("status", "pending_compliance_review"))
+        if status_filter and status_filter.lower() != "all" and req_status.lower() != status_filter.lower():
+            continue
+        owner = owners.get(gym.id)
+        results.append(
+            DeletionRequestRead(
+                gym_id=gym.id,
+                gym_name=gym.name,
+                gym_code=gym.code,
+                gym_status=gym.status,
+                owner_name=owner.full_name if owner else None,
+                owner_email=owner.email if owner else gym.email,
+                reason=str(req.get("reason", "")),
+                status=req_status,
+                requested_at=_parse_dt(req.get("requested_at")),
+                reviewed_at=_parse_dt(req.get("reviewed_at")),
+                review_note=req.get("review_note"),
+            )
+        )
+    results.sort(key=lambda row: row.requested_at or datetime.min.replace(tzinfo=UTC), reverse=True)
+    return results
+
+
+@router.post("/developer/gyms/{gym_id}/deletion-request/review", response_model=DeletionRequestRead)
+def review_deletion_request(
+    gym_id: UUID,
+    payload: DeletionRequestReviewPayload,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_super_admin),
+) -> DeletionRequestRead:
+    gym = db.scalar(select(Gym).where(Gym.id == gym_id).with_for_update())
+    if gym is None:
+        raise HTTPException(status_code=404, detail="Gym was not found.")
+    settings = dict(gym.settings or {})
+    req = settings.get("deletion_request")
+    if not isinstance(req, dict):
+        raise HTTPException(status_code=404, detail="No deletion request found for this gym.")
+
+    now = datetime.now(UTC)
+    updated_req = dict(req)
+    updated_req["reviewed_at"] = now.isoformat()
+    updated_req["reviewed_by"] = str(actor.id)
+    updated_req["review_note"] = payload.review_note.strip() or None
+
+    if payload.decision == "approve":
+        updated_req["status"] = "approved"
+        gym.status = GymStatus.DELETED.value
+        gym.is_active = False
+        audit_action = "gym.deletion_approved"
+    else:
+        updated_req["status"] = "rejected"
+        audit_action = "gym.deletion_rejected"
+        _notify_gym_owners(
+            db,
+            gym,
+            actor,
+            title="Gym deletion request reviewed",
+            body=(
+                "Your workspace deletion request was declined by PulseFit compliance."
+                + (f" Note: {updated_req['review_note']}" if updated_req.get("review_note") else "")
+            ),
+            category="deletion",
+            route="Settings",
+            resource_id=str(gym.id),
+            important=True,
+        )
+
+    settings["deletion_request"] = updated_req
+    gym.settings = settings
+    gym.updated_by = actor.id
+    _audit(
+        db,
+        actor,
+        audit_action,
+        "gym",
+        gym.id,
+        {"gym_id": gym.id, "decision": payload.decision, "review_note": updated_req["review_note"]},
+    )
+    db.commit()
+    db.refresh(gym)
+    owners = _owner_map_for_gyms(db, [gym.id])
+    owner = owners.get(gym.id)
+    return DeletionRequestRead(
+        gym_id=gym.id,
+        gym_name=gym.name,
+        gym_code=gym.code,
+        gym_status=gym.status,
+        owner_name=owner.full_name if owner else None,
+        owner_email=owner.email if owner else gym.email,
+        reason=str(updated_req.get("reason", "")),
+        status=str(updated_req["status"]),
+        requested_at=_parse_dt(updated_req.get("requested_at")),
+        reviewed_at=now,
+        review_note=updated_req.get("review_note"),
+    )
+
+
+@router.get("/developer/gyms/{gym_id}/invoices", response_model=list[GymInvoiceRead])
+def list_gym_invoices(
+    gym_id: UUID,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_super_admin),
+) -> list[GymInvoiceRead]:
+    gym = db.scalar(select(Gym).where(Gym.id == gym_id))
+    if gym is None:
+        raise HTTPException(status_code=404, detail="Gym was not found.")
+    raw_invoices = (gym.settings or {}).get("software_invoices", [])
+    if not isinstance(raw_invoices, list):
+        return []
+    return [GymInvoiceRead(**inv) for inv in raw_invoices if isinstance(inv, dict)]
+
+
+@router.post("/developer/gyms/{gym_id}/invoices", response_model=GymInvoiceRead, status_code=201)
+def create_gym_invoice(
+    gym_id: UUID,
+    payload: GymInvoiceCreate,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_super_admin),
+) -> GymInvoiceRead:
+    gym = db.scalar(select(Gym).where(Gym.id == gym_id).with_for_update())
+    if gym is None:
+        raise HTTPException(status_code=404, detail="Gym was not found.")
+    now = datetime.now(UTC)
+    invoice_number = f"INV-PF-{now.strftime('%Y%m')}-{secrets.token_hex(2).upper()}"
+    invoice_dict = {
+        "invoice_number": invoice_number,
+        "period": payload.period.strip(),
+        "issued_at": now.isoformat(),
+        "amount_cents": payload.amount_cents,
+        "currency": payload.currency,
+        "status": payload.status,
+        "due_date": payload.due_date.strip() if payload.due_date else None,
+        "paid_at": now.isoformat() if payload.status == "paid" else None,
+        "notes": payload.notes.strip() if payload.notes else None,
+        "pdf_url": payload.pdf_url.strip() if payload.pdf_url else None,
+    }
+    settings = dict(gym.settings or {})
+    invoices = [dict(item) for item in settings.get("software_invoices", []) if isinstance(item, dict)]
+    invoices.insert(0, invoice_dict)
+    settings["software_invoices"] = invoices
+    gym.settings = settings
+    gym.updated_by = actor.id
+    _audit(
+        db,
+        actor,
+        "gym_invoice.created",
+        "invoice",
+        gym.id,
+        {"gym_id": gym.id, "invoice_number": invoice_number, "amount_cents": payload.amount_cents, "status": payload.status},
+    )
+    _notify_gym_owners(
+        db,
+        gym,
+        actor,
+        title=f"New PulseFit SaaS invoice {invoice_number}",
+        body=f"Invoice for {payload.period.strip()} ({payload.currency} {payload.amount_cents / 100:.2f}) — status: {payload.status}.",
+        category="subscription",
+        route="Settings",
+        resource_id=invoice_number,
+    )
+    db.commit()
+    return GymInvoiceRead(**invoice_dict)
+
+
+@router.patch("/developer/gyms/{gym_id}/invoices/{invoice_number}", response_model=GymInvoiceRead)
+def update_gym_invoice(
+    gym_id: UUID,
+    invoice_number: str,
+    payload: GymInvoiceUpdate,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_super_admin),
+) -> GymInvoiceRead:
+    gym = db.scalar(select(Gym).where(Gym.id == gym_id).with_for_update())
+    if gym is None:
+        raise HTTPException(status_code=404, detail="Gym was not found.")
+    settings = dict(gym.settings or {})
+    invoices = [dict(item) for item in settings.get("software_invoices", []) if isinstance(item, dict)]
+    target = next((inv for inv in invoices if str(inv.get("invoice_number")) == invoice_number), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Invoice was not found.")
+
+    now = datetime.now(UTC)
+    if payload.status is not None:
+        target["status"] = payload.status
+        if payload.status == "paid" and not target.get("paid_at"):
+            target["paid_at"] = now.isoformat()
+        elif payload.status != "paid":
+            target["paid_at"] = None
+    if payload.notes is not None:
+        target["notes"] = payload.notes.strip() or None
+    if payload.pdf_url is not None:
+        target["pdf_url"] = payload.pdf_url.strip() or None
+
+    settings["software_invoices"] = invoices
+    gym.settings = settings
+    gym.updated_by = actor.id
+    _audit(
+        db,
+        actor,
+        "gym_invoice.updated",
+        "invoice",
+        gym.id,
+        {"gym_id": gym.id, "invoice_number": invoice_number, "status": target.get("status")},
+    )
+    db.commit()
+    return GymInvoiceRead(**target)
+
+
+@router.get("/developer/reviews", response_model=list[PlatformReviewRead])
+def list_platform_reviews(
+    gym_id: UUID | None = Query(default=None),
+    review_type: str | None = Query(default=None),
+    max_rating: int | None = Query(default=None, ge=1, le=5),
+    status_filter: str = Query(default="all", alias="status"),
+    limit: int = Query(default=200, ge=1, le=500),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_super_admin),
+) -> list[PlatformReviewRead]:
+    gym_rows: list[GymFeedback] = []
+    trainer_rows: list[TrainerFeedback] = []
+
+    if review_type in (None, "", "all", "gym"):
+        stmt = select(GymFeedback).order_by(GymFeedback.created_at.desc())
+        if gym_id is not None:
+            stmt = stmt.where(GymFeedback.gym_id == gym_id)
+        if max_rating is not None:
+            stmt = stmt.where(GymFeedback.rating <= max_rating)
+        if status_filter == "active":
+            stmt = stmt.where(GymFeedback.is_active.is_(True))
+        elif status_filter == "hidden":
+            stmt = stmt.where(GymFeedback.is_active.is_(False))
+        gym_rows = list(db.scalars(stmt.limit(limit)).all())
+
+    if review_type in (None, "", "all", "trainer"):
+        stmt = select(TrainerFeedback).order_by(TrainerFeedback.created_at.desc())
+        if gym_id is not None:
+            stmt = stmt.where(TrainerFeedback.gym_id == gym_id)
+        if max_rating is not None:
+            stmt = stmt.where(TrainerFeedback.rating <= max_rating)
+        if status_filter == "active":
+            stmt = stmt.where(TrainerFeedback.is_active.is_(True))
+        elif status_filter == "hidden":
+            stmt = stmt.where(TrainerFeedback.is_active.is_(False))
+        trainer_rows = list(db.scalars(stmt.limit(limit)).all())
+
+    gym_ids = {r.gym_id for r in gym_rows} | {r.gym_id for r in trainer_rows}
+    member_ids = {r.member_id for r in gym_rows} | {r.member_id for r in trainer_rows}
+    trainer_ids = {r.trainer_id for r in trainer_rows}
+
+    gyms_map = (
+        {g.id: g.name for g in db.scalars(select(Gym).where(Gym.id.in_(gym_ids))).all()} if gym_ids else {}
+    )
+    members_map = (
+        {m.id: m.member_name for m in db.scalars(select(Member).where(Member.id.in_(member_ids))).all()}
+        if member_ids
+        else {}
+    )
+    trainers_map = (
+        {t.id: t.full_name for t in db.scalars(select(Trainer).where(Trainer.id.in_(trainer_ids))).all()}
+        if trainer_ids
+        else {}
+    )
+
+    items: list[PlatformReviewRead] = [
+        PlatformReviewRead(
+            id=row.id,
+            review_type="gym",
+            gym_id=row.gym_id,
+            gym_name=gyms_map.get(row.gym_id, "Gym"),
+            member_id=row.member_id,
+            member_name=members_map.get(row.member_id, "Former member"),
+            rating=row.rating,
+            feedback=row.feedback_text,
+            owner_reply=row.owner_reply,
+            is_active=row.is_active,
+            created_at=row.created_at,
+        )
+        for row in gym_rows
+    ]
+    items.extend(
+        PlatformReviewRead(
+            id=row.id,
+            review_type="trainer",
+            gym_id=row.gym_id,
+            gym_name=gyms_map.get(row.gym_id, "Gym"),
+            member_id=row.member_id,
+            member_name=members_map.get(row.member_id, "Former member"),
+            trainer_id=row.trainer_id,
+            trainer_name=trainers_map.get(row.trainer_id, "Former trainer"),
+            rating=row.rating,
+            feedback=row.feedback_text or row.feedback_option,
+            owner_reply=row.owner_reply,
+            is_active=row.is_active,
+            created_at=row.created_at,
+        )
+        for row in trainer_rows
+    )
+    items.sort(key=lambda r: r.created_at, reverse=True)
+    return items[:limit]
+
+
+@router.patch("/developer/reviews/{review_type}/{review_id}/moderate", response_model=PlatformReviewRead)
+def moderate_platform_review(
+    review_type: str,
+    review_id: UUID,
+    payload: ReviewModerationPayload,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_super_admin),
+) -> PlatformReviewRead:
+    model = GymFeedback if review_type == "gym" else TrainerFeedback if review_type == "trainer" else None
+    if model is None:
+        raise HTTPException(status_code=404, detail="Review type was not found.")
+    review = db.scalar(select(model).where(model.id == review_id).with_for_update())
+    if review is None:
+        raise HTTPException(status_code=404, detail="Review was not found.")
+
+    review.is_active = payload.action == "restore"
+    review.updated_by = actor.id
+    _audit(
+        db,
+        actor,
+        "review.moderated",
+        f"{review_type}_feedback",
+        review.id,
+        {"gym_id": review.gym_id, "action": payload.action, "reason": payload.reason.strip()},
+    )
+    db.commit()
+    db.refresh(review)
+
+    gym = db.scalar(select(Gym).where(Gym.id == review.gym_id))
+    member = db.scalar(select(Member).where(Member.id == review.member_id))
+    trainer = (
+        db.scalar(select(Trainer).where(Trainer.id == review.trainer_id))
+        if review_type == "trainer"
+        else None
+    )
+    return PlatformReviewRead(
+        id=review.id,
+        review_type="gym" if review_type == "gym" else "trainer",
+        gym_id=review.gym_id,
+        gym_name=gym.name if gym else "Gym",
+        member_id=review.member_id,
+        member_name=member.member_name if member else "Former member",
+        trainer_id=getattr(review, "trainer_id", None),
+        trainer_name=trainer.full_name if trainer else None,
+        rating=review.rating,
+        feedback=review.feedback_text or getattr(review, "feedback_option", None),
+        owner_reply=review.owner_reply,
+        is_active=review.is_active,
+        created_at=review.created_at,
+    )
+
+
+GLOBAL_SETTINGS_KEY = "global"
+
+
+@router.get("/developer/platform-settings", response_model=PlatformSettingsRead)
+def get_platform_settings(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_permission(PermissionCode.MANAGE_PLATFORM_SETTINGS)),
+) -> PlatformSettingsRead:
+    try:
+        record = db.scalar(select(PlatformSetting).where(PlatformSetting.key == GLOBAL_SETTINGS_KEY))
+    except SQLAlchemyError:
+        db.rollback()
+        logger.warning("platform_settings table unavailable; serving default platform settings")
+        return PlatformSettingsRead()
+    if record is None:
+        return PlatformSettingsRead()
+    return PlatformSettingsRead(**(record.value or {}), updated_at=record.updated_at)
+
+
+@router.put("/developer/platform-settings", response_model=PlatformSettingsRead)
+def update_platform_settings(
+    payload: PlatformSettingsPayload,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_permission(PermissionCode.MANAGE_PLATFORM_SETTINGS)),
+) -> PlatformSettingsRead:
+    record = db.scalar(
+        select(PlatformSetting).where(PlatformSetting.key == GLOBAL_SETTINGS_KEY).with_for_update()
+    )
+    serialized = payload.model_dump(mode="json")
+    if record is None:
+        record = PlatformSetting(
+            key=GLOBAL_SETTINGS_KEY,
+            value=serialized,
+            created_by=actor.id,
+            updated_by=actor.id,
+        )
+        db.add(record)
+        db.flush()
+    else:
+        record.value = serialized
+        record.updated_by = actor.id
+    _audit(
+        db,
+        actor,
+        "platform_settings.updated",
+        "platform_setting",
+        record.id,
+        {"keys": sorted(serialized.keys())},
+    )
+    db.commit()
+    db.refresh(record)
+    return PlatformSettingsRead(**(record.value or {}), updated_at=record.updated_at)
+
+
+@router.get("/developer/runtime-metrics", response_model=dict)
+def get_developer_runtime_metrics(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_super_admin),
+) -> dict:
+    return collect_full_telemetry(db)
+
+
+@router.get("/developer/metrics/prometheus", response_class=PlainTextResponse)
+def get_developer_prometheus_metrics(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_super_admin),
+) -> PlainTextResponse:
+    body = render_prometheus_metrics(collect_full_telemetry(db))
+    return PlainTextResponse(content=body, media_type="text/plain; version=0.0.4")

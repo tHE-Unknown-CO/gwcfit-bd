@@ -10,6 +10,7 @@ from app.schemas.invitation import (
     InvitationCreateRequest,
     InvitationCreated,
     InvitationRead,
+    InvitationReissueRequest,
     InvitationValidateRequest,
     InvitationValidation,
 )
@@ -49,3 +50,14 @@ def revoke_invitation(
     db: Session = Depends(get_db),
 ) -> InvitationRead:
     return invitation_service.revoke_invitation(db, current_user, invitation_id)
+
+
+@router.post("/{invitation_id}/reissue", response_model=InvitationCreated, status_code=201)
+def reissue_invitation(
+    invitation_id: UUID,
+    payload: InvitationReissueRequest | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> InvitationCreated:
+    hours = payload.expires_in_hours if payload is not None else 168
+    return invitation_service.reissue_invitation(db, current_user, invitation_id, expires_in_hours=hours)

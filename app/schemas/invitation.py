@@ -18,6 +18,10 @@ class InvitationRead(BaseModel):
     gym_name: str | None = None
     role: RoleName
     email: EmailStr | None
+    phone: str | None = None
+    invited_name: str | None = None
+    invitation_type: str = "standard"
+    existing_member_id: UUID | None = None
     status: InvitationStatus
     expires_at: datetime
     use_count: int
@@ -29,6 +33,10 @@ class InvitationRead(BaseModel):
     token: str | None = None
 
     model_config = {"from_attributes": True}
+
+
+class InvitationReissueRequest(BaseModel):
+    expires_in_hours: int = Field(default=168, ge=1, le=720)
 
 
 class InvitationCreated(InvitationRead):

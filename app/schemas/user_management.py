@@ -3,7 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
-from app.models.enums import RoleName
+from app.models.enums import PermissionCode, RoleName
 from app.schemas.auth import validate_password_bytes
 from app.schemas.common import EnterpriseRead
 
@@ -75,6 +75,25 @@ class UserRead(EnterpriseRead):
     phone: str | None
     role: RoleName
     status: UserStatus
+    is_email_verified: bool = False
+
+
+class PermissionOverrideItem(BaseModel):
+    permission: PermissionCode
+    allowed: bool
+
+
+class UserPermissionsRead(BaseModel):
+    user_id: UUID
+    role: RoleName
+    default_permissions: list[str]
+    overrides: list[PermissionOverrideItem]
+    effective_permissions: list[str]
+    assignable_permissions: list[str]
+
+
+class UserPermissionsUpdate(BaseModel):
+    overrides: list[PermissionOverrideItem] = Field(default_factory=list)
 
 
 class UserRoleCounts(BaseModel):
@@ -82,5 +101,4 @@ class UserRoleCounts(BaseModel):
     member: int = 0
     trainer: int = 0
     receptionist: int = 0
-    sub_admin: int = 0
     gym_owner: int = 0

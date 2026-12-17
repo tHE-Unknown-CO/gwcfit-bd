@@ -24,9 +24,10 @@ def test_receptionist_can_manage_front_desk_plans_trainers_and_payments():
     assert has_permission(user(RoleName.RECEPTIONIST), PermissionCode.MANAGE_PAYMENTS)
 
 
-def test_sub_admin_permission_override_allows_member_management():
-    sub_admin = user(RoleName.SUB_ADMIN, [override(PermissionCode.MANAGE_MEMBERS, True)])
-    assert has_permission(sub_admin, PermissionCode.MANAGE_MEMBERS)
+def test_trainer_permission_override_allows_scan_attendance():
+    trainer = user(RoleName.TRAINER, [override(PermissionCode.SCAN_ATTENDANCE, True)])
+    assert has_permission(trainer, PermissionCode.SCAN_ATTENDANCE)
+    assert "sub_admin" not in {role.value for role in RoleName}
 
 
 def test_owner_permission_override_can_revoke_specific_permission():

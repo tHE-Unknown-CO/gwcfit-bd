@@ -1,3 +1,4 @@
+import hashlib
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -5,7 +6,11 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.services.gym_access import require_active_gym
+from app.services.gym_access import (
+    get_user_plan_restriction,
+    require_active_gym,
+    require_active_gym_or_expired_owner_plan,
+)
 
 from app.auth.jwt import create_token, decode_token
 from app.auth.passwords import hash_password, hash_token, verify_password, verify_token
@@ -34,11 +39,35 @@ from app.schemas.auth import (
 )
 from app.utils.codes import generate_gym_code, generate_token
 from app.services import invitations as invitation_service
+from app.services.notification_service import notify_payment_approval_requested
+from app.services.nutrition_engine import auto_assign_default_diet_plan
+from app.services.token_revocation import token_revocation_store
 
 settings = get_settings()
+_VALID_ROLE_VALUES = frozenset(role.value for role in RoleName)
+
+_SENSITIVE_PROFILE_KEYS = frozenset({
+    "email_otp",
+    "phone_otp",
+    "email_otp_hash",
+    "phone_otp_hash",
+    "email_otp_expires_at",
+    "phone_otp_expires_at",
+})
 
 
-def _public_user(user: User) -> AuthenticatedUser:
+def _sanitize_public_profile(raw_profile: dict | None) -> dict:
+    if not raw_profile:
+        return {}
+    return {k: v for k, v in raw_profile.items() if k not in _SENSITIVE_PROFILE_KEYS}
+
+
+def _account_lockout_key(email: str) -> str:
+    return hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()[:16]
+
+
+def _public_user(user: User, db: Session | None = None) -> AuthenticatedUser:
+    restriction_reason, plan_expiry_date = get_user_plan_restriction(db, user) if db is not None else (None, None)
     return AuthenticatedUser(
         id=user.id,
         gym_id=user.gym_id,
@@ -49,15 +78,18 @@ def _public_user(user: User) -> AuthenticatedUser:
         permissions=sorted(get_effective_permissions(user), key=lambda permission: permission.value),
         phone=getattr(user, "phone", None),
         is_email_verified=bool(getattr(user, "is_email_verified", False)),
-        profile=getattr(user, "profile", None) or {},
+        profile=_sanitize_public_profile(getattr(user, "profile", None)),
+        access_restricted=restriction_reason is not None,
+        restriction_reason=restriction_reason,
+        plan_expiry_date=plan_expiry_date,
     )
 
 
-def get_authenticated_user(user: User) -> AuthenticatedUser:
-    return _public_user(user)
+def get_authenticated_user(user: User, db: Session | None = None) -> AuthenticatedUser:
+    return _public_user(user, db=db)
 
 
-def _issue_tokens(user: User) -> TokenPair:
+def _issue_tokens(user: User, auth_app: str = "pulsefit-app") -> TokenPair:
     permissions = [permission.value for permission in get_effective_permissions(user)]
     access_token = create_token(
         subject=user.id,
@@ -66,6 +98,7 @@ def _issue_tokens(user: User) -> TokenPair:
         token_type="access",
         permissions=permissions,
         expires_delta=timedelta(minutes=settings.access_token_expire_minutes),
+        extra_claims={"auth_app": auth_app},
     )
     refresh_token = create_token(
         subject=user.id,
@@ -74,6 +107,7 @@ def _issue_tokens(user: User) -> TokenPair:
         token_type="refresh",
         permissions=permissions,
         expires_delta=timedelta(days=settings.refresh_token_expire_days),
+        extra_claims={"auth_app": auth_app},
     )
     return TokenPair(access_token=access_token, refresh_token=refresh_token)
 
@@ -152,6 +186,7 @@ def _ensure_member_profile_for_user(
     )
     db.add(member)
     db.flush()
+    auto_assign_default_diet_plan(db, member, gym=gym, actor_id=user.id, commit=False)
 
     if plan is not None:
         payment = Payment(
@@ -164,14 +199,29 @@ def _ensure_member_profile_for_user(
             status="pending",
             provider_reference=f"INV-{int(datetime.now(UTC).timestamp())}",
             extra_data={
+                "source": "member_onboarding",
                 "duration_days": plan.duration_days,
                 "plan_name": plan.name,
                 "onboarding_channel": "invitation",
+                "gym_timezone": getattr(gym, "timezone", None) or "UTC",
             },
             created_by=user.id,
             updated_by=user.id,
         )
         db.add(payment)
+        db.flush()
+        notify_payment_approval_requested(
+            db,
+            gym_id=gym.id,
+            member_name=user.full_name,
+            plan_name=plan.name,
+            amount_cents=plan.price_cents,
+            currency=plan.currency,
+            payment_id=payment.id,
+            reference=payment.provider_reference,
+            source="invitation_checkout",
+            actor_id=user.id,
+        )
 
     return member
 
@@ -217,12 +267,13 @@ def _ensure_trainer_profile_for_user(db: Session, user: User, gym: Gym) -> Train
     return trainer
 
 
-def list_gym_options(db: Session) -> list[Gym]:
+def list_gym_options(db: Session, limit: int = 200) -> list[Gym]:
+    bounded_limit = max(1, min(limit, 200))
     statement = (
         select(Gym)
         .where(Gym.is_active.is_(True), Gym.status == GymStatus.ACTIVE.value)
         .order_by(Gym.name.asc())
-        .limit(200)
+        .limit(bounded_limit)
     )
     return list(db.scalars(statement).all())
 
@@ -365,7 +416,7 @@ def register_existing_gym_user(db: Session, payload: GymUserRegistrationRequest)
     user.refresh_token_hash = hash_token(tokens.refresh_token)
     db.commit()
     db.refresh(user)
-    return AuthResponse(user=_public_user(user), tokens=tokens)
+    return AuthResponse(user=_public_user(user, db=db), tokens=tokens)
 
 
 def _record_login(
@@ -396,8 +447,23 @@ def login(
     ip_address: str | None = None,
     user_agent: str | None = None,
 ) -> AuthResponse:
+    lockout_key = _account_lockout_key(str(payload.email))
+    lockout_remaining = token_revocation_store.get_login_lockout_remaining(lockout_key)
+    if lockout_remaining > 0:
+        _record_login(
+            db, email=str(payload.email), user=None, success=False,
+            failure_reason="account_locked", ip_address=ip_address, user_agent=user_agent,
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Account temporarily locked due to repeated failed login attempts. Try again later.",
+            headers={"Retry-After": str(lockout_remaining)},
+        )
+
     user = _existing_user(db, payload.email)
     if user is None or not verify_password(payload.password, user.hashed_password):
+        token_revocation_store.record_login_failure(lockout_key)
         _record_login(
             db, email=str(payload.email), user=user, success=False,
             failure_reason="invalid_credentials", ip_address=ip_address, user_agent=user_agent,
@@ -411,9 +477,27 @@ def login(
         )
         db.commit()
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is inactive.")
+    if user.role not in _VALID_ROLE_VALUES:
+        _record_login(
+            db, email=user.email, user=user, success=False,
+            failure_reason="unsupported_role", ip_address=ip_address, user_agent=user_agent,
+        )
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account role is no longer supported.")
 
-    require_active_gym(db, user)
-    tokens = _issue_tokens(user)
+    is_super_admin = user.role == RoleName.SUPER_ADMIN.value
+    expects_super_admin = payload.auth_app == "pulsefit-super-admin"
+    if is_super_admin != expects_super_admin:
+        _record_login(
+            db, email=user.email, user=user, success=False,
+            failure_reason="wrong_application", ip_address=ip_address, user_agent=user_agent,
+        )
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account must use its designated PulseFit application.")
+
+    require_active_gym_or_expired_owner_plan(db, user)
+    token_revocation_store.reset_login_failures(lockout_key)
+    tokens = _issue_tokens(user, payload.auth_app)
     user.refresh_token_hash = hash_token(tokens.refresh_token)
     _record_login(
         db, email=user.email, user=user, success=True, failure_reason=None,
@@ -421,11 +505,13 @@ def login(
     )
     db.commit()
     db.refresh(user)
-    return AuthResponse(user=_public_user(user), tokens=tokens)
+    return AuthResponse(user=_public_user(user, db=db), tokens=tokens)
 
 
 def refresh(db: Session, payload: RefreshTokenRequest) -> TokenPair:
     token_payload = decode_token(payload.refresh_token, expected_type="refresh")
+    if token_payload.get("auth_app", "pulsefit-app") != payload.auth_app:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token belongs to another application.")
     try:
         user_id = UUID(token_payload["sub"])
     except (KeyError, TypeError, ValueError) as exc:
@@ -437,9 +523,14 @@ def refresh(db: Session, payload: RefreshTokenRequest) -> TokenPair:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token is invalid.")
     if not verify_token(payload.refresh_token, user.refresh_token_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token is invalid.")
+    if user.role not in _VALID_ROLE_VALUES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account role is no longer supported.")
 
-    require_active_gym(db, user)
-    tokens = _issue_tokens(user)
+    require_active_gym_or_expired_owner_plan(db, user)
+    is_super_admin = user.role == RoleName.SUPER_ADMIN.value
+    if is_super_admin != (payload.auth_app == "pulsefit-super-admin"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account must use its designated PulseFit application.")
+    tokens = _issue_tokens(user, payload.auth_app)
     user.refresh_token_hash = hash_token(tokens.refresh_token)
     db.commit()
     return tokens
@@ -449,6 +540,11 @@ def logout(db: Session, user: User) -> None:
     user.profile = {**(user.profile or {}), "push_tokens": []}
     user.refresh_token_hash = None
     db.commit()
+    token_revocation_store.revoke_user_before(
+        str(user.id),
+        int(datetime.now(UTC).timestamp() * 1000),
+        ttl_seconds=settings.access_token_expire_minutes * 60 + 60,
+    )
 
 
 def forgot_password(db: Session, email: str) -> ForgotPasswordResponse:
@@ -463,7 +559,7 @@ def forgot_password(db: Session, email: str) -> ForgotPasswordResponse:
     )
     db.commit()
     return ForgotPasswordResponse(
-        message="Password reset token generated. Send it through email in production.",
+        message="If the account exists, password reset instructions were sent.",
         reset_token=token if settings.environment == "local" else None,
     )
 
@@ -486,6 +582,11 @@ def reset_password(db: Session, token: str, new_password: str) -> None:
         user.password_reset_token_expires_at = None
         user.refresh_token_hash = None
         db.commit()
+        token_revocation_store.revoke_user_before(
+            str(user.id),
+            int(datetime.now(UTC).timestamp() * 1000),
+            ttl_seconds=settings.access_token_expire_minutes * 60 + 60,
+        )
         return
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Reset token is invalid or expired.")
 
@@ -496,6 +597,11 @@ def change_password(db: Session, user: User, payload: ChangePasswordRequest) -> 
     user.hashed_password = hash_password(payload.new_password)
     user.refresh_token_hash = None
     db.commit()
+    token_revocation_store.revoke_user_before(
+        str(user.id),
+        int(datetime.now(UTC).timestamp() * 1000),
+        ttl_seconds=settings.access_token_expire_minutes * 60 + 60,
+    )
 
 
 def verify_email(db: Session, token: str) -> None:

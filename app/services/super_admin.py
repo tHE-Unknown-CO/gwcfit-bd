@@ -4,6 +4,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth.passwords import hash_password
+from app.models.audit import AuditLog
 from app.models.enums import RoleName
 from app.models.gym import Gym
 from app.models.user import User
@@ -60,6 +61,19 @@ def create_gym_admin(
         updated_by=actor.id,
     )
     db.add(gym_admin)
+    db.flush()
+    db.add(
+        AuditLog(
+            gym_id=gym.id,
+            actor_user_id=actor.id,
+            action="gym_admin.created",
+            resource_type="gym",
+            resource_id=gym.id,
+            extra_data={"gym_name": gym.name, "admin_email": gym_admin.email},
+            created_by=actor.id,
+            updated_by=actor.id,
+        )
+    )
 
     try:
         db.commit()

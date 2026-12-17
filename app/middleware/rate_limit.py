@@ -134,6 +134,7 @@ class InMemoryRateLimitBackend:
         self.max_buckets = max_buckets
         self.requests: dict[str, deque[float]] = defaultdict(deque)
         self.last_seen: dict[str, float] = {}
+        self.blocked_until: dict[str, float] = {}
 
     def acquire(self, key: str, limit: int, window_seconds: float) -> RateLimitResult:
         now = time.monotonic()
@@ -180,6 +181,31 @@ class InMemoryRateLimitBackend:
     def reset(self, key: str) -> None:
         self.requests.pop(key, None)
         self.last_seen.pop(key, None)
+        self.blocked_until.pop(key, None)
+
+    def set_block(self, key: str, duration_seconds: int) -> None:
+        if duration_seconds <= 0:
+            return
+        now = time.monotonic()
+        if key not in self.blocked_until and len(self.blocked_until) >= self.max_buckets:
+            oldest_key = min(self.blocked_until, key=self.blocked_until.__getitem__)
+            self.blocked_until.pop(oldest_key, None)
+        self.blocked_until[key] = max(self.blocked_until.get(key, 0.0), now + duration_seconds)
+
+    def get_block_remaining(self, key: str) -> int:
+        until = self.blocked_until.get(key)
+        if until is None:
+            return 0
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            self.blocked_until.pop(key, None)
+            return 0
+        return max(1, int(remaining))
+
+    def clear(self) -> None:
+        self.requests.clear()
+        self.last_seen.clear()
+        self.blocked_until.clear()
 
 
 REDIS_SLIDING_WINDOW_ACQUIRE_LUA = """
@@ -280,7 +306,19 @@ class RedisRateLimitBackend:
 
     def reset(self, key: str) -> None:
         redis_key = f"pulsefit:rl:{key}"
-        self.client.delete(redis_key)
+        block_key = f"pulsefit:rl:block:{key}"
+        self.client.delete(redis_key, block_key)
+
+    def set_block(self, key: str, duration_seconds: int) -> None:
+        if duration_seconds <= 0:
+            return
+        block_key = f"pulsefit:rl:block:{key}"
+        self.client.set(block_key, b"1", ex=int(duration_seconds))
+
+    def get_block_remaining(self, key: str) -> int:
+        block_key = f"pulsefit:rl:block:{key}"
+        ttl = int(self.client.ttl(block_key))
+        return ttl if ttl > 0 else 0
 
 
 class RateLimitStorageManager:
@@ -377,6 +415,45 @@ class RateLimitStorageManager:
                 pass
         self.in_memory.reset(key)
 
+    def set_block(self, key: str, duration_seconds: int) -> None:
+        if self.redis_available and self.redis_backend:
+            try:
+                self.redis_backend.set_block(key, duration_seconds)
+                return
+            except Exception as exc:
+                logger.warning("Redis set_block error (%s); storing in-memory.", exc)
+                self.redis_available = False
+                self.last_redis_check = time.monotonic()
+        elif self._should_retry_redis():
+            self._check_redis_recovery()
+            if self.redis_available and self.redis_backend:
+                try:
+                    self.redis_backend.set_block(key, duration_seconds)
+                    return
+                except Exception:
+                    self.redis_available = False
+        self.in_memory.set_block(key, duration_seconds)
+
+    def get_block_remaining(self, key: str) -> int:
+        if self.redis_available and self.redis_backend:
+            try:
+                return self.redis_backend.get_block_remaining(key)
+            except Exception as exc:
+                logger.warning("Redis get_block_remaining error (%s); checking in-memory.", exc)
+                self.redis_available = False
+                self.last_redis_check = time.monotonic()
+        elif self._should_retry_redis():
+            self._check_redis_recovery()
+            if self.redis_available and self.redis_backend:
+                try:
+                    return self.redis_backend.get_block_remaining(key)
+                except Exception:
+                    self.redis_available = False
+        return self.in_memory.get_block_remaining(key)
+
+    def clear_in_memory(self) -> None:
+        self.in_memory.clear()
+
 
 class InMemoryRateLimitMiddleware(BaseHTTPMiddleware):
     """
@@ -398,20 +475,39 @@ class InMemoryRateLimitMiddleware(BaseHTTPMiddleware):
         max_buckets: int = 10_000,
         trusted_proxies: list[str] | None = None,
         enable_redis: bool | None = None,
+        global_limit_per_minute: int | None = None,
+        pre_auth_ip_limit_per_minute: int | None = None,
+        reports_limit_per_minute: int | None = None,
+        abuse_strike_threshold: int | None = None,
+        abuse_strike_window_seconds: int | None = None,
+        abuse_block_seconds: int | None = None,
     ):
         super().__init__(app)
         settings = get_settings()
         self.limit_per_minute = limit_per_minute or settings.rate_limit_per_minute
+        self.global_limit_per_minute = global_limit_per_minute or settings.rate_limit_global_per_minute
+        self.pre_auth_ip_limit = pre_auth_ip_limit_per_minute or settings.rate_limit_pre_auth_ip_per_minute
         self.auth_login_ip_limit = settings.auth_login_ip_limit_per_minute
-        self.auth_login_account_limit = settings.auth_login_account_limit_per_minute
+        self.auth_login_account_limit = settings.auth_login_account_limit_per_window
+        self.auth_login_account_window_sec = float(settings.auth_login_account_window_seconds)
         self.auth_login_failed_ip_limit = settings.auth_login_failed_ip_limit_per_minute
         self.auth_register_ip_limit = settings.auth_register_ip_limit_per_minute
+        self.auth_otp_limit = settings.auth_otp_account_limit_per_window
+        self.auth_otp_window_sec = float(settings.auth_otp_window_seconds)
+        self.auth_step_up_limit = settings.auth_step_up_limit_per_window
+        self.auth_step_up_window_sec = float(settings.auth_step_up_window_seconds)
         self.auth_forgot_account_limit = settings.auth_forgot_password_account_limit_per_window
         self.auth_forgot_window_sec = float(settings.auth_forgot_password_window_seconds)
         self.auth_forgot_ip_limit = settings.auth_forgot_password_ip_limit_per_window
         self.invitation_validate_limit = settings.invitation_validate_limit_per_minute
         self.invitation_token_limit = settings.invitation_token_limit_per_minute
         self.public_write_limit = settings.public_write_rate_limit_per_minute
+        self.reports_limit = reports_limit_per_minute or settings.reports_rate_limit_per_minute
+        self.abuse_strike_threshold = abuse_strike_threshold or settings.rate_limit_abuse_strike_threshold
+        self.abuse_strike_window_sec = float(
+            abuse_strike_window_seconds or settings.rate_limit_abuse_strike_window_seconds
+        )
+        self.abuse_block_seconds = abuse_block_seconds or settings.rate_limit_abuse_block_seconds
 
         use_redis = enable_redis if enable_redis is not None else settings.rate_limit_redis_enabled
         self.storage = RateLimitStorageManager(
@@ -464,8 +560,43 @@ class InMemoryRateLimitMiddleware(BaseHTTPMiddleware):
         limit: int,
         retry_after: int,
         message: str = "Too many requests. Please retry shortly.",
+        *,
+        bucket: str = "general",
+        client_ip: str | None = None,
+        user_id: str | None = None,
+        record_strike: bool = True,
     ) -> JSONResponse:
         request_id = get_request_id(request)
+        effective_ip = client_ip or getattr(request.state, "client_ip", None)
+        if record_strike and self.abuse_strike_threshold > 0:
+            strike_subject = f"usr:{user_id}" if user_id else (f"ip:{effective_ip}" if effective_ip else None)
+            if strike_subject:
+                strike_res = self.storage.acquire(
+                    f"abuse:strikes:{strike_subject}",
+                    limit=max(1, self.abuse_strike_threshold - 1),
+                    window_seconds=self.abuse_strike_window_sec,
+                )
+                if not strike_res.allowed:
+                    self.storage.set_block(strike_subject, self.abuse_block_seconds)
+                    retry_after = max(retry_after, self.abuse_block_seconds)
+                    message = "Client temporarily blocked due to repeated rate-limit violations. Please retry later."
+
+        logger.warning(
+            json.dumps(
+                {
+                    "event": "rate_limit_exceeded",
+                    "request_id": request_id,
+                    "client_ip": effective_ip,
+                    "user_id": user_id,
+                    "method": request.method,
+                    "path": request.url.path,
+                    "bucket": bucket,
+                    "limit": limit,
+                    "retry_after": retry_after,
+                },
+                separators=(",", ":"),
+            )
+        )
         return JSONResponse(
             status_code=429,
             content={
@@ -494,8 +625,53 @@ class InMemoryRateLimitMiddleware(BaseHTTPMiddleware):
         client_ip = self.get_client_ip(request)
         request.state.client_ip = client_ip
 
+        # 0a. Global server request ceiling
+        global_res = self.storage.acquire(
+            "global:all",
+            limit=self.global_limit_per_minute,
+            window_seconds=60.0,
+        )
+        if not global_res.allowed:
+            return self._make_429_response(
+                request,
+                limit=global_res.limit,
+                retry_after=global_res.retry_after,
+                message="Service is experiencing high traffic. Please retry shortly.",
+                bucket="global",
+                client_ip=client_ip,
+                record_strike=False,
+            )
+
+        # 0b. Temporary abusive-client block check
+        block_remaining = self.storage.get_block_remaining(f"ip:{client_ip}")
+        if block_remaining > 0:
+            return self._make_429_response(
+                request,
+                limit=0,
+                retry_after=block_remaining,
+                message="Client temporarily blocked due to excessive requests. Please retry later.",
+                bucket="temp_block",
+                client_ip=client_ip,
+                record_strike=False,
+            )
+
+        # 0c. Pre-auth IP safety ceiling before JWT inspection or endpoint branching
+        pre_auth_res = self.storage.acquire(
+            f"ip:preauth:{client_ip}",
+            limit=self.pre_auth_ip_limit,
+            window_seconds=60.0,
+        )
+        if not pre_auth_res.allowed:
+            return self._make_429_response(
+                request,
+                limit=pre_auth_res.limit,
+                retry_after=pre_auth_res.retry_after,
+                bucket="pre_auth_ip",
+                client_ip=client_ip,
+            )
+
         # 1. Login Endpoint — Layered Multi-Key Abuse Protection
-        if request.method == "POST" and path == "/api/v1/auth/login":
+        if request.method == "POST" and path in {"/api/v1/auth/login", "/api/v1/auth/super-admin/login"}:
             email = await self._extract_json_field(request, "email")
             account_hash = hash_identifier(email) if email else None
 
@@ -527,12 +703,12 @@ class InMemoryRateLimitMiddleware(BaseHTTPMiddleware):
                     message="Too many failed login attempts from this network. Please retry shortly.",
                 )
 
-            # 1c. Account Brute-Force Limit (stops targeted guessing: e.g. 10 attempts/min per account)
+            # 1c. Account Brute-Force Limit (stops targeted guessing: e.g. 5 attempts/5 min per account)
             if account_hash:
                 acct_res = self.storage.check_only(
                     f"auth:login:account:{account_hash}",
                     limit=self.auth_login_account_limit,
-                    window_seconds=60.0,
+                    window_seconds=self.auth_login_account_window_sec,
                 )
                 if not acct_res.allowed:
                     return self._make_429_response(
@@ -540,6 +716,8 @@ class InMemoryRateLimitMiddleware(BaseHTTPMiddleware):
                         limit=acct_res.limit,
                         retry_after=acct_res.retry_after,
                         message="Too many login attempts for this account. Please retry shortly.",
+                        bucket="login_account",
+                        client_ip=client_ip,
                     )
 
             # Execute authentication request
@@ -549,7 +727,10 @@ class InMemoryRateLimitMiddleware(BaseHTTPMiddleware):
             if response.status_code == 401:
                 self.storage.record_event(f"auth:login:ip:failed:{client_ip}", window_seconds=60.0)
                 if account_hash:
-                    self.storage.record_event(f"auth:login:account:{account_hash}", window_seconds=60.0)
+                    self.storage.record_event(
+                        f"auth:login:account:{account_hash}",
+                        window_seconds=self.auth_login_account_window_sec,
+                    )
             elif response.status_code == 200 and account_hash:
                 # OWASP: Successful login resets failed-attempt account counter
                 self.storage.reset(f"auth:login:account:{account_hash}")
@@ -600,11 +781,49 @@ class InMemoryRateLimitMiddleware(BaseHTTPMiddleware):
             "/api/v1/auth/reset-password",
             "/api/v1/auth/verify-email",
             "/api/v1/auth/refresh",
+            "/api/v1/auth/super-admin/refresh",
         }:
             limit = 60 if path.endswith("/refresh") else 15
             res = self.storage.acquire(f"auth:op:{path}:{client_ip}", limit=limit, window_seconds=60.0)
             if not res.allowed:
                 return self._make_429_response(request, limit=res.limit, retry_after=res.retry_after)
+
+            response = await call_next(request)
+            response.headers.setdefault("X-RateLimit-Limit", str(limit))
+            response.headers.setdefault("X-RateLimit-Remaining", str(res.remaining))
+            return response
+
+        # 3b. OTP Contact Verification & Step-Up Authentication (5 attempts / 5 min)
+        if request.method == "POST" and path in {
+            "/api/v1/auth/confirm-pending-contact",
+            "/api/v1/auth/step-up",
+        }:
+            verified_user_id = self._get_verified_user_id(request)
+            subject_key = f"usr:{verified_user_id}" if verified_user_id else f"ip:{client_ip}"
+            if path.endswith("/confirm-pending-contact"):
+                limit = self.auth_otp_limit
+                window_sec = self.auth_otp_window_sec
+                bucket = "auth_otp"
+            else:
+                limit = self.auth_step_up_limit
+                window_sec = self.auth_step_up_window_sec
+                bucket = "auth_step_up"
+
+            res = self.storage.acquire(
+                f"auth:sensitive:{bucket}:{subject_key}",
+                limit=limit,
+                window_seconds=window_sec,
+            )
+            if not res.allowed:
+                return self._make_429_response(
+                    request,
+                    limit=res.limit,
+                    retry_after=res.retry_after,
+                    message="Too many verification attempts. Please retry later.",
+                    bucket=bucket,
+                    client_ip=client_ip,
+                    user_id=verified_user_id,
+                )
 
             response = await call_next(request)
             response.headers.setdefault("X-RateLimit-Limit", str(limit))
@@ -707,8 +926,24 @@ class InMemoryRateLimitMiddleware(BaseHTTPMiddleware):
             response.headers.setdefault("X-RateLimit-Remaining", str(ip_res.remaining))
             return response
 
-        # 6. Public Inquiries / Leads
-        if request.method == "POST" and path == "/api/v1/gym-inquiries":
+        if request.method == "POST" and path == "/api/v1/invitations/claims/scan-receipt":
+            ip_res = self.storage.acquire(f"invitation:scan_receipt:ip:{client_ip}", limit=20, window_seconds=60.0)
+            if not ip_res.allowed:
+                return self._make_429_response(
+                    request,
+                    limit=ip_res.limit,
+                    retry_after=ip_res.retry_after,
+                    message="Too many receipt scan requests from this network. Please retry shortly.",
+                )
+
+            response = await call_next(request)
+            response.headers.setdefault("X-RateLimit-Limit", "20")
+            response.headers.setdefault("X-RateLimit-Remaining", str(ip_res.remaining))
+            return response
+
+        # 6. Public Inquiries / Leads (platform owner leads + gym website member leads)
+        is_gym_website_inquiry = path.startswith("/api/v1/gyms/public/") and path.rstrip("/").endswith("/inquiries")
+        if request.method == "POST" and (path == "/api/v1/gym-inquiries" or is_gym_website_inquiry):
             res = self.storage.acquire(
                 f"public:inquiries:ip:{client_ip}",
                 limit=self.public_write_limit,
@@ -722,26 +957,80 @@ class InMemoryRateLimitMiddleware(BaseHTTPMiddleware):
             response.headers.setdefault("X-RateLimit-Remaining", str(res.remaining))
             return response
 
+        # 6b. Public Gym Directory / Website Read Scraping Protection
+        if request.method == "GET" and path.startswith("/api/v1/gyms/public"):
+            res = self.storage.acquire(
+                f"public:gyms:read:ip:{client_ip}",
+                limit=60,
+                window_seconds=60.0,
+            )
+            if not res.allowed:
+                return self._make_429_response(request, limit=res.limit, retry_after=res.retry_after)
+
+            response = await call_next(request)
+            response.headers.setdefault("X-RateLimit-Limit", "60")
+            response.headers.setdefault("X-RateLimit-Remaining", str(res.remaining))
+            return response
+
         # 7. Authenticated General and Domain-Specific Endpoints (Shared Wi-Fi Support)
         verified_user_id = self._get_verified_user_id(request)
         if verified_user_id:
+            user_block_remaining = self.storage.get_block_remaining(f"usr:{verified_user_id}")
+            if user_block_remaining > 0:
+                return self._make_429_response(
+                    request,
+                    limit=0,
+                    retry_after=user_block_remaining,
+                    message="Client temporarily blocked due to excessive requests. Please retry later.",
+                    bucket="temp_block",
+                    client_ip=client_ip,
+                    user_id=verified_user_id,
+                    record_strike=False,
+                )
+
             # Verified JWT user: each member has an independent quota regardless of shared public IP.
             if path.startswith("/api/v1/attendance"):
-                key = f"usr:{verified_user_id}:attendance"
-                limit = 60
+                if (
+                    "/credentials/enroll" in path
+                    or path.endswith("/revoke")
+                    or path.startswith("/api/v1/attendance/readers/")
+                ):
+                    key = f"usr:{verified_user_id}:att_dev"
+                    limit = 10
+                elif path.endswith("/nfc/challenge") or path.endswith("/qr/issue"):
+                    key = f"usr:{verified_user_id}:att_issue"
+                    limit = 60
+                elif (
+                    path.endswith("/nfc/verify")
+                    or path.endswith("/qr/redeem")
+                    or path.endswith("/scan-qr")
+                    or path.endswith("/daily/scan")
+                ):
+                    key = f"usr:{verified_user_id}:att_verify"
+                    limit = 60
+                else:
+                    key = f"usr:{verified_user_id}:att_read"
+                    limit = 120
             elif path.startswith("/api/v1/payments") or path.startswith("/api/v1/membership-checkout"):
                 key = f"usr:{verified_user_id}:payments"
                 limit = 30
             elif path.startswith("/api/v1/reports"):
                 key = f"usr:{verified_user_id}:reports"
-                limit = 30
+                limit = self.reports_limit
             else:
                 key = f"usr:{verified_user_id}:general"
                 limit = self.limit_per_minute
 
             res = self.storage.acquire(key, limit=limit, window_seconds=60.0)
             if not res.allowed:
-                return self._make_429_response(request, limit=res.limit, retry_after=res.retry_after)
+                return self._make_429_response(
+                    request,
+                    limit=res.limit,
+                    retry_after=res.retry_after,
+                    bucket=key,
+                    client_ip=client_ip,
+                    user_id=verified_user_id,
+                )
 
             response = await call_next(request)
             response.headers.setdefault("X-RateLimit-Limit", str(limit))

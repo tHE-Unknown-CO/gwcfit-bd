@@ -4,7 +4,7 @@ from fastapi import HTTPException
 from app.services.gym_access import require_active_gym
 
 
-@pytest.mark.parametrize("role", ["gym_owner", "member", "trainer", "receptionist", "sub_admin"])
+@pytest.mark.parametrize("role", ["gym_owner", "member", "trainer", "receptionist"])
 @pytest.mark.parametrize("gym", [None, SimpleNamespace(id="gym", is_active=False, status="deleted"), SimpleNamespace(id="gym", is_active=True, status="suspended")])
 def test_block_every_tenant_role(role, gym):
     with pytest.raises(HTTPException) as error:

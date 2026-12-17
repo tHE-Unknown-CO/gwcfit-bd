@@ -1,5 +1,10 @@
 from app.models import (  # noqa: F401
     Attendance,
+    AttendanceChallenge,
+    AttendanceDeviceCredential,
+    AttendanceQrToken,
+    AttendanceReaderDevice,
+    AttendanceVerificationAttempt,
     AuditLog,
     Base,
     DietPlan,
@@ -7,6 +12,7 @@ from app.models import (  # noqa: F401
     Gym,
     Invoice,
     Member,
+    MemberInquiry,
     MembershipPlan,
     Notification,
     NotificationDelivery,

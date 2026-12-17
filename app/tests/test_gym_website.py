@@ -1,9 +1,11 @@
-﻿from types import SimpleNamespace as NS
+from types import SimpleNamespace as NS
 from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 from app.services import gym_website as service
+from app.services import member_inquiries
+from app.schemas.member_inquiry import PublicMemberInquiryCreated
 from app.schemas.gym_website import GymWebsiteEdit, WebsitePerson, WebsitePhoto
 
 
@@ -41,6 +43,10 @@ def test_public_website_queries_only_active_records_for_requested_gym():
         def scalars(self,statement):
             sql = str(statement)
             assert gym_id in statement.compile().params.values()
+            if 'gym_feedback' in sql:
+                assert 'gym_feedback.gym_id =' in sql
+                assert 'gym_feedback.is_active IS true' in sql
+                return NS(all=lambda: [])
             table = 'membership_plans' if 'membership_plans' in sql else 'trainers' if 'FROM trainers' in sql else 'users'
             assert f'{table}.gym_id =' in sql
             assert f'{table}.is_active IS true' in sql
@@ -52,6 +58,58 @@ def test_public_website_queries_only_active_records_for_requested_gym():
     assert result.owners[0].photo_url.endswith('owner.jpg')
     assert 'private_field' not in result.model_dump_json()
     assert 'email' not in result.owners[0].model_dump()
+
+
+def test_price_access_tokens_are_per_browser_and_not_ip_based():
+    gym_id = uuid4()
+    first = member_inquiries.create_price_access_token()
+    second = member_inquiries.create_price_access_token()
+    assert first != second
+    assert member_inquiries.price_access_token_hash(gym_id, first) != member_inquiries.price_access_token_hash(gym_id, second)
+    assert member_inquiries.price_access_token_hash(gym_id, first) == member_inquiries.price_access_token_hash(gym_id, first)
+
+
+def test_public_website_unlocks_only_when_the_browser_token_matches():
+    gym_id = uuid4()
+    gym = NS(id=gym_id, name='My Gym', address=None, phone=None, email=None, settings={})
+    class Session:
+        def __init__(self, unlocked): self.unlocked = unlocked; self.scalar_calls = 0
+        def scalar(self, statement):
+            self.scalar_calls += 1
+            return gym if self.scalar_calls == 1 else (uuid4() if self.unlocked else None)
+        def scalars(self, statement):
+            return NS(all=lambda: [])
+    token_hash = member_inquiries.price_access_token_hash(gym_id, 'browser-a-token')
+    assert service.public_website(Session(True), gym_id, token_hash).prices_unlocked is True
+    assert service.public_website(Session(False), gym_id, token_hash).prices_unlocked is False
+
+
+def test_public_inquiry_sets_a_browser_only_price_access_cookie(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.database.session import get_db
+    gym_id = uuid4()
+    token = 'browser-only-token'
+    monkeypatch.setattr(member_inquiries, 'create_price_access_token', lambda: token)
+    def submit(_db, received_gym_id, _payload, received_token):
+        assert received_gym_id == gym_id
+        assert received_token == token
+        return PublicMemberInquiryCreated(id=uuid4(), message='Thanks!')
+    monkeypatch.setattr(member_inquiries, 'submit_public_inquiry', submit)
+    previous = app.dependency_overrides.copy()
+    app.dependency_overrides[get_db] = lambda: object()
+    try:
+        response = TestClient(app).post(f'/api/v1/gyms/public/{gym_id}/inquiries', json={
+            'full_name': 'Asha Sharma', 'phone': '9876543210',
+            'primary_goal': 'general_fitness', 'consent': True,
+        })
+        assert response.status_code == 201
+        cookie = response.headers['set-cookie']
+        assert f'pf_price_access_{str(gym_id).replace("-", "")}={token}' in cookie
+        assert 'HttpOnly' in cookie and 'SameSite=lax' in cookie
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous)
 
 
 def test_save_preserves_unrelated_settings_and_rejects_foreign_people(monkeypatch):
@@ -120,7 +178,7 @@ def test_editor_discards_selections_for_deactivated_team_records():
     assert profile.trainer_overrides == []
 
 
-@pytest.mark.parametrize('role', ['sub_admin', 'trainer', 'receptionist', 'member'])
+@pytest.mark.parametrize('role', ['trainer', 'receptionist', 'member'])
 def test_other_roles_cannot_edit_even_with_configuration_permission(role):
     gym_id = uuid4()
     user = actor(gym_id,role)

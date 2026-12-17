@@ -1,5 +1,7 @@
 from fastapi import APIRouter
 
+from app.core.config import get_settings
+
 from app.api.v1 import (
     attendance,
     auth,
@@ -9,6 +11,7 @@ from app.api.v1 import (
     gyms,
     invitations,
     member,
+    member_inquiries,
     members,
     membership_plans,
     membership_checkout,
@@ -28,12 +31,14 @@ api_router = APIRouter()
 
 @api_router.get("/", tags=["system"])
 def api_root() -> dict[str, str]:
-    return {
+    payload: dict[str, str] = {
         "status": "ok",
         "version": "v1",
-        "docs": "/docs",
-        "openapi": "/api/v1/openapi.json",
     }
+    if get_settings().environment.lower() not in {"production", "prod"}:
+        payload["docs"] = "/docs"
+        payload["openapi"] = "/api/v1/openapi.json"
+    return payload
 
 
 api_router.include_router(auth.router)
@@ -46,6 +51,7 @@ api_router.include_router(gyms.router)
 api_router.include_router(member.router)
 api_router.include_router(membership_checkout.router)
 api_router.include_router(members.router)
+api_router.include_router(member_inquiries.router)
 api_router.include_router(staff.router)
 api_router.include_router(trainers.router)
 api_router.include_router(users.router)

@@ -28,6 +28,12 @@ class TrainerUpdate(BaseModel):
     extra_data: dict | None = None
 
 
+class TrainerSelfUpdate(BaseModel):
+    phone: str | None = Field(default=None, max_length=40)
+    bio: str | None = Field(default=None, max_length=1200)
+    specialties: list[str] | None = None
+
+
 class TrainerRead(EnterpriseRead):
     gym_id: UUID
     gym_name: str | None = None

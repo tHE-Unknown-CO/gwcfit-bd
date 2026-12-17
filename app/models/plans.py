@@ -55,15 +55,22 @@ class DietPlan(TenantMixin, EnterpriseMixin, Base):
 
     member_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("members.id"), nullable=False)
     trainer_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("trainers.id"), nullable=True)
+    template_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("diet_plan_templates.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     title: Mapped[str] = mapped_column(String(180), nullable=False)
     category: Mapped[str] = mapped_column(String(40), nullable=False, default="Custom", server_default="Custom")
     calories_per_day: Mapped[int] = mapped_column(Integer, nullable=False)
+    macro_split_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     starts_at: Mapped[date | None] = mapped_column(Date, nullable=True)
     ends_at: Mapped[date | None] = mapped_column(Date, nullable=True)
     meals: Mapped[list[dict]] = mapped_column(JSONB, default=list, nullable=False)
 
     member = relationship("Member", foreign_keys=[member_id])
     trainer = relationship("Trainer", foreign_keys=[trainer_id])
+    template = relationship("DietPlanTemplate", foreign_keys=[template_id])
 
     @property
     def member_name(self) -> str | None:

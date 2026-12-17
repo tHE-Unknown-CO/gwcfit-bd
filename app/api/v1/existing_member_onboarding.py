@@ -1,7 +1,9 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from sqlalchemy.orm import Session
+
+from app.api.v1.auth import _set_refresh_cookie
 
 from app.database.session import get_db
 from app.dependencies.auth import get_current_user
@@ -19,6 +21,7 @@ from app.schemas.existing_member_onboarding import (
     ReceiptScanResponse,
 )
 from app.services import existing_member_onboarding as onboarding_service
+from app.services.notification_service import publish_gym_payment_reviewers_live
 
 router = APIRouter(prefix="/invitations", tags=["existing-member-onboarding"])
 
@@ -42,16 +45,20 @@ def bulk_create_existing_member_invitations(
 
 
 @router.post("/claims/scan-receipt", response_model=ReceiptScanResponse)
-def scan_receipt(payload: ReceiptScanRequest) -> ReceiptScanResponse:
-    return onboarding_service.scan_receipt(payload)
+def scan_receipt(payload: ReceiptScanRequest, db: Session = Depends(get_db)) -> ReceiptScanResponse:
+    return onboarding_service.scan_receipt(db, payload)
 
 
 @router.post("/claims/submit", response_model=dict, status_code=status.HTTP_201_CREATED)
 def submit_claim(
     payload: ExistingMemberClaimSubmitRequest,
+    request: Request,
+    response: Response,
     db: Session = Depends(get_db),
 ) -> dict:
     auth_resp, claim_read = onboarding_service.submit_claim(db, payload)
+    _set_refresh_cookie(response, auth_resp.tokens.refresh_token)
+    publish_gym_payment_reviewers_live(db, request, claim_read.gym_id)
     return {
         "auth": auth_resp.model_dump(),
         "claim": claim_read.model_dump(),

@@ -21,11 +21,16 @@ from app.schemas.invitation import (
 )
 
 GYM_INVITABLE_ROLES = {
-    RoleName.SUB_ADMIN,
     RoleName.TRAINER,
     RoleName.RECEPTIONIST,
     RoleName.MEMBER,
 }
+GYM_INVITATION_MANAGER_ROLES = {
+    RoleName.GYM_OWNER,
+    RoleName.RECEPTIONIST,
+}
+_GYM_INVITABLE_ROLE_VALUES = {role.value for role in GYM_INVITABLE_ROLES}
+_VALID_ROLE_VALUES = [role.value for role in RoleName]
 
 
 def _now() -> datetime:
@@ -58,6 +63,10 @@ def _read(invitation: Invitation) -> InvitationRead:
         gym_name=invitation.gym.name if invitation.gym else None,
         role=RoleName(invitation.role),
         email=invitation.email,
+        phone=getattr(invitation, "phone", None),
+        invited_name=getattr(invitation, "invited_name", None),
+        invitation_type=getattr(invitation, "invitation_type", None) or "standard",
+        existing_member_id=getattr(invitation, "existing_member_id", None),
         status=InvitationStatus(invitation.status),
         expires_at=invitation.expires_at,
         use_count=invitation.use_count,
@@ -66,7 +75,7 @@ def _read(invitation: Invitation) -> InvitationRead:
         created_by=invitation.created_by,
         used_at=invitation.used_at,
         used_by=invitation.used_by,
-        # Raw invitation tokens are returned only once by the create endpoint.
+        # Raw invitation tokens are returned only once by the create/reissue endpoints.
         # List/read responses deliberately never re-expose bearer credentials.
         token=None,
     )
@@ -87,20 +96,33 @@ def _audit(db: Session, invitation: Invitation, actor_id, action: str) -> None:
     )
 
 
+def _can_manage_invitation(actor: User, invitation: Invitation) -> bool:
+    actor_role = RoleName(actor.role)
+    if actor_role == RoleName.SUPER_ADMIN:
+        return True
+    if actor.gym_id is None or actor.gym_id != invitation.gym_id:
+        return False
+    if actor_role == RoleName.GYM_OWNER:
+        return True
+    if actor_role == RoleName.RECEPTIONIST:
+        return invitation.role in _GYM_INVITABLE_ROLE_VALUES
+    return False
+
+
 def create_invitation(db: Session, actor: User, payload: InvitationCreateRequest) -> InvitationCreated:
     actor_role = RoleName(actor.role)
     if actor_role == RoleName.SUPER_ADMIN:
         if payload.role != RoleName.GYM_OWNER:
             _fail("Application owners can only invite gym owners.", status.HTTP_403_FORBIDDEN)
         gym = None
-    elif actor_role == RoleName.GYM_OWNER:
+    elif actor_role in GYM_INVITATION_MANAGER_ROLES:
         if payload.role not in GYM_INVITABLE_ROLES:
-            _fail("Gym owners can only invite gym-scoped users.", status.HTTP_403_FORBIDDEN)
+            _fail("Gym staff can only invite gym-scoped users.", status.HTTP_403_FORBIDDEN)
         if actor.gym_id is None:
-            _fail("Gym owner account is not assigned to a gym.", status.HTTP_409_CONFLICT)
+            _fail("Account is not assigned to a gym.", status.HTTP_409_CONFLICT)
         gym = _active_gym(db, actor.gym_id)
     else:
-        _fail("Only the application owner or a gym owner can create invitations.", status.HTTP_403_FORBIDDEN)
+        _fail("Only the application owner, a gym owner, or a receptionist can create invitations.", status.HTTP_403_FORBIDDEN)
 
     raw_token = secrets.token_urlsafe(32)
     invitation = Invitation(
@@ -127,16 +149,19 @@ def list_invitations(
     actor_role = RoleName(actor.role)
     statement = (
         select(Invitation)
+        .where(Invitation.role.in_(_VALID_ROLE_VALUES))
         .order_by(Invitation.created_at.desc())
         .offset(skip)
         .limit(min(limit, 200))
     )
-    if actor_role == RoleName.GYM_OWNER:
+    if actor_role in GYM_INVITATION_MANAGER_ROLES:
         if actor.gym_id is None:
             return []
         statement = statement.where(Invitation.gym_id == actor.gym_id)
+        if actor_role == RoleName.RECEPTIONIST:
+            statement = statement.where(Invitation.role.in_(_GYM_INVITABLE_ROLE_VALUES))
     elif actor_role != RoleName.SUPER_ADMIN:
-        _fail("Only the application owner or a gym owner can view invitations.", status.HTTP_403_FORBIDDEN)
+        _fail("Only the application owner, a gym owner, or a receptionist can view invitations.", status.HTTP_403_FORBIDDEN)
 
     invitations = list(db.scalars(statement).all())
     changed = False
@@ -153,10 +178,7 @@ def revoke_invitation(db: Session, actor: User, invitation_id) -> InvitationRead
     invitation = db.scalar(select(Invitation).where(Invitation.id == invitation_id).with_for_update())
     if invitation is None:
         _fail("Invitation was not found.", status.HTTP_404_NOT_FOUND)
-    actor_role = RoleName(actor.role)
-    if actor_role != RoleName.SUPER_ADMIN and not (
-        actor_role == RoleName.GYM_OWNER and actor.gym_id == invitation.gym_id
-    ):
+    if not _can_manage_invitation(actor, invitation):
         _fail("You cannot revoke this invitation.", status.HTTP_403_FORBIDDEN)
     _normalize_status(invitation)
     if invitation.status != InvitationStatus.ACTIVE.value:
@@ -170,6 +192,47 @@ def revoke_invitation(db: Session, actor: User, invitation_id) -> InvitationRead
     return _read(invitation)
 
 
+def reissue_invitation(
+    db: Session, actor: User, invitation_id, *, expires_in_hours: int = 168
+) -> InvitationCreated:
+    source = db.scalar(select(Invitation).where(Invitation.id == invitation_id).with_for_update())
+    if source is None:
+        _fail("Invitation was not found.", status.HTTP_404_NOT_FOUND)
+    if not _can_manage_invitation(actor, source):
+        _fail("You cannot reissue this invitation.", status.HTTP_403_FORBIDDEN)
+    if source.gym_id is not None:
+        _active_gym(db, source.gym_id)
+
+    _normalize_status(source)
+    if source.status == InvitationStatus.ACTIVE.value:
+        source.status = InvitationStatus.REVOKED.value
+        source.is_active = False
+        source.updated_by = actor.id
+        _audit(db, source, actor.id, "invitation.revoked_for_reissue")
+
+    raw_token = secrets.token_urlsafe(32)
+    fresh = Invitation(
+        gym_id=source.gym_id,
+        role=source.role,
+        email=source.email,
+        phone=getattr(source, "phone", None),
+        invited_name=getattr(source, "invited_name", None),
+        invitation_type=getattr(source, "invitation_type", None) or "standard",
+        existing_member_id=getattr(source, "existing_member_id", None),
+        token_hash=hash_token(raw_token),
+        expires_at=_now() + timedelta(hours=expires_in_hours),
+        created_by=actor.id,
+        updated_by=actor.id,
+    )
+    db.add(fresh)
+    db.flush()
+    _audit(db, fresh, actor.id, "invitation.reissued")
+    db.commit()
+    db.refresh(fresh)
+    result = _read(fresh)
+    return InvitationCreated(**result.model_dump(exclude={"token"}), token=raw_token)
+
+
 def get_valid_invitation(db: Session, token: str, *, lock: bool = False) -> Invitation:
     statement = select(Invitation).where(Invitation.token_hash == hash_token(token.strip()))
     if lock:
@@ -177,6 +240,8 @@ def get_valid_invitation(db: Session, token: str, *, lock: bool = False) -> Invi
     invitation = db.scalar(statement)
     if invitation is None:
         _fail("Invitation token is invalid.")
+    if invitation.role not in _VALID_ROLE_VALUES:
+        _fail("Invitation role is no longer supported.", status.HTTP_403_FORBIDDEN)
     _normalize_status(invitation)
     if invitation.status != InvitationStatus.ACTIVE.value or not invitation.is_active:
         _fail(f"Invitation is {invitation.status}.")

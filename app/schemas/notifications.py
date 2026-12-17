@@ -61,3 +61,37 @@ class NotificationPreferenceUpdate(BaseModel):
         if self.enabled and (self.category == "promotion" or self.channel in {"email", "sms", "whatsapp"}) and not self.consent_version:
             raise ValueError("Explicit consent version is required")
         return self
+
+
+class BroadcastNotificationRequest(BaseModel):
+    title: str = Field(min_length=2, max_length=180)
+    body: str = Field(min_length=4, max_length=1200)
+    audience: Literal["all_owners", "active_owners", "trial_owners", "gym"] = "all_owners"
+    gym_id: UUID | None = None
+    include_staff: bool = False
+    important: bool = False
+
+    @model_validator(mode="after")
+    def validate_audience(self):
+        self.title = self.title.strip()
+        self.body = self.body.strip()
+        if not self.title or not self.body:
+            raise ValueError("Title and message body are required.")
+        if self.audience == "gym" and self.gym_id is None:
+            raise ValueError("Select a target gym when audience is 'gym'.")
+        return self
+
+
+class BroadcastNotificationResponse(BaseModel):
+    recipients_count: int
+    message: str
+
+
+class NotificationBulkDeleteRequest(BaseModel):
+    notification_ids: list[UUID] = Field(min_length=1, max_length=200)
+
+
+class NotificationBulkDeleteResponse(BaseModel):
+    status: str = "deleted"
+    deleted_count: int
+    deleted_ids: list[UUID]

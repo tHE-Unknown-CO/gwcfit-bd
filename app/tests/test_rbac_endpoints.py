@@ -239,7 +239,9 @@ def test_super_admin_creates_gym_admin():
 
     assert response.status_code == 201
     assert response.json()["gym_admin"]["role"] == RoleName.GYM_OWNER.value
-    assert len(db.added) == 2
+    non_audit = [item for item in db.added if type(item).__name__ != "AuditLog"]
+    assert len(non_audit) == 2
+    assert any(type(item).__name__ == "AuditLog" and item.action == "gym_admin.created" for item in db.added)
     assert isinstance(db.added[0], Gym)
     assert isinstance(db.added[1], User)
     assert db.added[1].gym_id == db.added[0].id
@@ -347,7 +349,6 @@ def test_gym_owner_lists_registered_gym_users_by_role():
                 make_db_user(RoleName.MEMBER, gym_id=gym_id, full_name="Ava Stone", email="ava@example.com"),
                 make_db_user(RoleName.TRAINER, gym_id=gym_id, full_name="Tara Coach", email="tara@example.com"),
                 make_db_user(RoleName.RECEPTIONIST, gym_id=gym_id, full_name="Riya Desk", email="riya@example.com"),
-                make_db_user(RoleName.SUB_ADMIN, gym_id=gym_id, full_name="Sam Admin", email="sam@example.com"),
             ]
         ]
     )
@@ -361,7 +362,6 @@ def test_gym_owner_lists_registered_gym_users_by_role():
         RoleName.MEMBER.value,
         RoleName.TRAINER.value,
         RoleName.RECEPTIONIST.value,
-        RoleName.SUB_ADMIN.value,
     }
 
 
@@ -383,9 +383,11 @@ def test_gym_admin_creates_user_under_own_gym():
         )
 
     assert response.status_code == 201
-    assert len(db.added) == 2
-    user = db.added[0]
-    member = db.added[1]
+    non_audit = [item for item in db.added if type(item).__name__ != "AuditLog"]
+    assert len(non_audit) == 2
+    assert any(type(item).__name__ == "AuditLog" and item.action == "user.created" for item in db.added)
+    user = non_audit[0]
+    member = non_audit[1]
     assert isinstance(user, User)
     assert isinstance(member, Member)
     assert user.gym_id == gym.id
@@ -400,7 +402,6 @@ def test_gym_admin_creates_every_managed_role_under_own_gym():
         (RoleName.MEMBER, Member, [None, None]),
         (RoleName.TRAINER, Trainer, [None, None]),
         (RoleName.RECEPTIONIST, None, []),
-        (RoleName.SUB_ADMIN, None, []),
     )
 
     for role, expected_profile_type, profile_scalar_results in cases:
@@ -425,13 +426,15 @@ def test_gym_admin_creates_every_managed_role_under_own_gym():
         assert db.added[0].role == role.value
         assert response.json()["gym_id"] == str(gym.id)
         assert response.json()["role"] == role.value
+        non_audit = [item for item in db.added if type(item).__name__ != "AuditLog"]
+        assert any(type(item).__name__ == "AuditLog" and item.action == "user.created" for item in db.added)
         if expected_profile_type is None:
-            assert len(db.added) == 1
+            assert len(non_audit) == 1
         else:
-            assert len(db.added) == 2
-            assert isinstance(db.added[1], expected_profile_type)
-            assert db.added[1].gym_id == gym.id
-            assert db.added[1].user_id == db.added[0].id
+            assert len(non_audit) == 2
+            assert isinstance(non_audit[1], expected_profile_type)
+            assert non_audit[1].gym_id == gym.id
+            assert non_audit[1].user_id == non_audit[0].id
 
 
 def test_gym_admin_cannot_create_user_for_another_gym():
@@ -536,39 +539,60 @@ def test_gym_admin_lists_users_for_own_gym_with_role_filter():
     assert response.json()[0]["gym_id"] == str(gym_id)
 
 
-def test_sub_admin_with_staff_permission_lists_only_gym_users():
-    gym_id = uuid4()
-    sub_admin = make_user(
-        RoleName.SUB_ADMIN,
-        gym_id=gym_id,
-        overrides=[permission_override(PermissionCode.MANAGE_STAFF)],
-    )
-    db = FakeSession(
-        scalars_results=[
-            [
-                make_db_user(RoleName.MEMBER, gym_id=gym_id, full_name="Ava Stone", email="ava-subadmin@example.com"),
-                make_db_user(RoleName.RECEPTIONIST, gym_id=gym_id, full_name="Riya Desk", email="riya-subadmin@example.com"),
-            ]
-        ]
-    )
+def test_removed_sub_admin_role_is_rejected_for_users_invitations_and_auth():
+    import pytest
+    from fastapi import HTTPException
+    from fastapi.security import HTTPAuthorizationCredentials
+    from app.auth.jwt import create_token
+    from app.auth.passwords import hash_password
+    from datetime import timedelta
 
-    with client_as(sub_admin, db) as client:
-        response = client.get("/api/v1/users")
-
-    assert response.status_code == 200
-    assert {user["role"] for user in response.json()} == {RoleName.MEMBER.value, RoleName.RECEPTIONIST.value}
-    assert {user["gym_id"] for user in response.json()} == {str(gym_id)}
-
-
-def test_sub_admin_without_staff_permission_cannot_manage_users():
-    sub_admin = make_user(RoleName.SUB_ADMIN, gym_id=uuid4())
+    gym_admin = make_user(RoleName.GYM_OWNER, gym_id=uuid4())
     db = FakeSession()
+    with client_as(gym_admin, db) as client:
+        create_resp = client.post(
+            "/api/v1/users",
+            json={
+                "name": "Legacy Admin",
+                "email": "legacy-subadmin@example.com",
+                "password": "securepass123",
+                "role": "sub_admin",
+            },
+        )
+        assert create_resp.status_code == 422
 
-    with client_as(sub_admin, db) as client:
-        response = client.get("/api/v1/users")
+        inv_resp = client.post(
+            "/api/v1/invitations",
+            json={"role": "sub_admin", "email": "legacy-subadmin@example.com"},
+        )
+        assert inv_resp.status_code == 422
 
-    assert response.status_code == 403
-    assert response.json()["detail"] == "User management access is required."
+    legacy_user = make_db_user(RoleName.RECEPTIONIST, gym_id=gym_admin.gym_id, full_name="Legacy", email="legacy@example.com")
+    legacy_user.role = "sub_admin"
+    legacy_user.hashed_password = hash_password("securepass123")
+
+    token = create_token(
+        subject=legacy_user.id,
+        token_type="access",
+        role="sub_admin",
+        gym_id=gym_admin.gym_id,
+        expires_delta=timedelta(minutes=15),
+    )
+    with pytest.raises(HTTPException) as exc:
+        get_current_user(HTTPAuthorizationCredentials(scheme="Bearer", credentials=token), FakeSession(scalar_results=[legacy_user]))
+    assert exc.value.status_code == 401
+
+    login_db = FakeSession(scalar_results=[legacy_user])
+    app.dependency_overrides[get_db] = lambda: login_db
+    try:
+        with TestClient(app) as client:
+            login_resp = client.post(
+                "/api/v1/auth/login",
+                json={"email": legacy_user.email, "password": "securepass123"},
+            )
+        assert login_resp.status_code == 403
+    finally:
+        app.dependency_overrides.clear()
 
 
 def test_gym_admin_counts_users_for_own_gym():
@@ -580,7 +604,6 @@ def test_gym_admin_counts_users_for_own_gym():
                 (RoleName.MEMBER.value, 3),
                 (RoleName.TRAINER.value, 2),
                 (RoleName.RECEPTIONIST.value, 1),
-                (RoleName.SUB_ADMIN.value, 1),
             ]
         ]
     )
@@ -590,11 +613,10 @@ def test_gym_admin_counts_users_for_own_gym():
 
     assert response.status_code == 200
     assert response.json() == {
-        "total": 7,
+        "total": 6,
         "member": 3,
         "trainer": 2,
         "receptionist": 1,
-        "sub_admin": 1,
         "gym_owner": 0,
     }
 
@@ -716,9 +738,11 @@ def test_super_admin_creates_gym_owner_for_existing_gym():
         )
 
     assert response.status_code == 201
-    assert len(db.added) == 1
-    assert db.added[0].gym_id == gym.id
-    assert db.added[0].role == RoleName.GYM_OWNER.value
+    non_audit = [item for item in db.added if type(item).__name__ != "AuditLog"]
+    assert len(non_audit) == 1
+    assert any(type(item).__name__ == "AuditLog" and item.action == "user.created" for item in db.added)
+    assert non_audit[0].gym_id == gym.id
+    assert non_audit[0].role == RoleName.GYM_OWNER.value
 
 
 def test_gym_admin_creates_own_gym_member():
@@ -933,7 +957,7 @@ def test_public_owner_site_inquiry_is_saved_to_database():
     assert db.committed is True
 
 
-def test_owner_site_rejects_reused_inquiry_email():
+def test_owner_site_does_not_enumerate_reused_inquiry_email():
     db = FakeSession(scalar_results=[uuid4()])
     app.dependency_overrides[get_db] = lambda: db
     try:
@@ -946,8 +970,9 @@ def test_owner_site_rejects_reused_inquiry_email():
     finally:
         app.dependency_overrides.clear()
 
-    assert response.status_code == 409
-    assert "already exists" in response.json()["detail"]
+    assert response.status_code == 201
+    assert response.json()["status"] == "new"
+    assert "already exists" not in response.text
     assert db.added == []
 
 
@@ -968,7 +993,7 @@ def test_notification_integrity_failure_does_not_reject_new_enquiry(monkeypatch)
     assert db.rolled_back is False
 
 
-def test_only_contact_unique_violations_report_duplicate_enquiry():
+def test_only_contact_unique_violations_are_absorbed_without_enumeration():
     from sqlalchemy.exc import IntegrityError
     from fastapi import HTTPException
     from app.api.v1.developer_portal import create_gym_inquiry
@@ -976,8 +1001,8 @@ def test_only_contact_unique_violations_report_duplicate_enquiry():
     payload = GymInquiryCreate(full_name="New Owner", email="unused@example.com", phone="9876543210",
                                gym_name="New gym", active_members_range="Under 100")
     for sqlstate, constraint, expected in [
-        ("23505", "ix_gym_inquiries_email", 409),
-        ("23505", "ix_gym_inquiries_phone", 409),
+        ("23505", "ix_gym_inquiries_email", 201),
+        ("23505", "ix_gym_inquiries_phone", 201),
         ("23505", "gym_inquiries_pkey", 503),
         ("23502", None, 503),
         ("23503", "gym_inquiries_interested_plan_id_fkey", 503),
@@ -989,17 +1014,21 @@ def test_only_contact_unique_violations_report_duplicate_enquiry():
                 error.diag = SimpleNamespace(constraint_name=constraint)
                 raise IntegrityError("insert enquiry", {}, error)
         db = FailedSession()
-        try:
-            create_gym_inquiry(payload, db)
-            raise AssertionError("Expected the save error to be reported")
-        except HTTPException as exc:
-            assert exc.status_code == expected
-            if expected == 503:
+        if expected == 201:
+            synthetic = create_gym_inquiry(payload, db)
+            assert synthetic.status == "new"
+            assert synthetic.email == "unused@example.com"
+        else:
+            try:
+                create_gym_inquiry(payload, db)
+                raise AssertionError("Expected the save error to be reported")
+            except HTTPException as exc:
+                assert exc.status_code == expected
                 assert "already exists" not in exc.detail
         assert db.rolled_back is True
 
 
-def test_owner_site_rejects_mobile_number_used_by_existing_user():
+def test_owner_site_does_not_enumerate_mobile_number_used_by_existing_user():
     db = FakeSession(scalar_results=[None, uuid4()])
     app.dependency_overrides[get_db] = lambda: db
     try:
@@ -1012,8 +1041,51 @@ def test_owner_site_rejects_mobile_number_used_by_existing_user():
     finally:
         app.dependency_overrides.clear()
 
-    assert response.status_code == 409
-    assert "mobile number" in response.json()["detail"]
+    assert response.status_code == 201
+    assert response.json()["status"] == "new"
+    assert "already exists" not in response.text
+    assert "mobile number" not in response.text
+    assert db.added == []
+
+
+def test_owner_site_inquiry_honeypot_discards_bot_submission_silently():
+    db = FakeSession()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/v1/gym-inquiries", json={
+                "full_name": "Spam Bot", "email": "bot@example.com",
+                "phone": "9876543210", "gym_name": "Bot Fitness",
+                "active_members_range": "Under 100",
+                "company": "Spam Bot LLC",
+            })
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 201
+    assert response.json()["status"] == "new"
+    assert db.added == []
+    assert db.committed is False
+
+
+def test_owner_site_inquiry_requires_turnstile_when_secret_configured(monkeypatch):
+    from types import SimpleNamespace as _SimpleNamespace
+    from app.services import captcha
+
+    monkeypatch.setattr(captcha, "get_settings", lambda: _SimpleNamespace(turnstile_secret_key="secret-turnstile-key"))
+    db = FakeSession()
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        with TestClient(app) as client:
+            missing_res = client.post("/api/v1/gym-inquiries", json={
+                "full_name": "Arjun Kumar", "email": "arjun@example.com",
+                "phone": "9876543210", "gym_name": "Arjun Fitness",
+                "active_members_range": "100–300",
+            })
+    finally:
+        app.dependency_overrides.clear()
+
+    assert missing_res.status_code == 400
     assert db.added == []
 
 

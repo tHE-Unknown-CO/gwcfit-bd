@@ -1,11 +1,11 @@
 from collections import defaultdict
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models.attendance import Attendance
+from app.models.attendance import Attendance, AttendanceVerificationAttempt
 from app.models.billing import Payment, Subscription
 from app.models.enums import GymStatus, PaymentStatus, RoleName
 from app.models.gym import Gym
@@ -16,12 +16,25 @@ from app.models.gym_feedback import GymFeedback
 from app.models.trainer_feedback import TrainerFeedback
 from app.schemas.gym_feedback import GymFeedbackReview, GymFeedbackSummary
 from app.schemas.ratings import ManagedReview, RatingTrendPoint, RatingsDashboard, TrainerRatingPerformance
-from app.schemas.reports import DashboardStats, PlatformGymPoint, PlatformReport, PlatformRevenuePoint
+from app.schemas.reports import (
+    AttendanceMethodBreakdown,
+    DashboardStats,
+    PlatformGymPoint,
+    PlatformReport,
+    PlatformRevenuePoint,
+)
+from app.services.attendance_verification import gym_day_window
 
 
 def get_dashboard_stats(db: Session, gym_id: UUID) -> DashboardStats:
-    today = datetime.now(UTC).date()
-    start_of_day = datetime.combine(today, time.min, tzinfo=UTC)
+    gym = db.get(Gym, gym_id)
+    if gym is not None:
+        start_of_day, end_of_day, _, local_today = gym_day_window(gym)
+        today = local_today
+    else:
+        today = datetime.now(UTC).date()
+        start_of_day = datetime.combine(today, time.min, tzinfo=UTC)
+        end_of_day = start_of_day + timedelta(days=1)
     start_of_month = datetime(today.year, today.month, 1, tzinfo=UTC)
 
     active_members = db.scalar(
@@ -34,6 +47,7 @@ def get_dashboard_stats(db: Session, gym_id: UUID) -> DashboardStats:
         select(func.count(Attendance.id)).where(
             Attendance.gym_id == gym_id,
             Attendance.check_in_at >= start_of_day,
+            Attendance.check_in_at < end_of_day,
             Attendance.is_active.is_(True),
         )
     ) or 0
@@ -51,6 +65,66 @@ def get_dashboard_stats(db: Session, gym_id: UUID) -> DashboardStats:
         trainers=trainers,
         checkins_today=checkins_today,
         revenue_cents_this_month=revenue_cents_this_month,
+    )
+
+
+def get_attendance_method_breakdown(db: Session, gym_id: UUID, *, days: int = 30) -> AttendanceMethodBreakdown:
+    bounded_days = min(max(int(days or 30), 1), 365)
+    cutoff = datetime.now(UTC) - timedelta(days=bounded_days)
+    grouped_rows = db.execute(
+        select(
+            Attendance.source,
+            Attendance.verification_method,
+            func.count(Attendance.id),
+        )
+        .where(
+            Attendance.gym_id == gym_id,
+            Attendance.is_active.is_(True),
+            Attendance.check_in_at >= cutoff,
+        )
+        .group_by(Attendance.source, Attendance.verification_method)
+    ).all()
+
+    total = 0
+    nfc = 0
+    qr_code = 0
+    manual = 0
+    other = 0
+    by_method: dict[str, int] = defaultdict(int)
+    for source_val, verification_method, count in grouped_rows:
+        cnt = int(count or 0)
+        total += cnt
+        src = (source_val or "").lower()
+        if src == "nfc":
+            nfc += cnt
+        elif src == "qr_code":
+            qr_code += cnt
+        elif src == "manual":
+            manual += cnt
+        else:
+            other += cnt
+        key = verification_method or src or "unknown"
+        by_method[key] += cnt
+
+    rejected_attempts = (
+        db.scalar(
+            select(func.count(AttendanceVerificationAttempt.id)).where(
+                AttendanceVerificationAttempt.gym_id == gym_id,
+                AttendanceVerificationAttempt.outcome == "rejected",
+                AttendanceVerificationAttempt.created_at >= cutoff,
+            )
+        )
+        or 0
+    )
+    return AttendanceMethodBreakdown(
+        days=bounded_days,
+        total=total,
+        nfc=nfc,
+        qr_code=qr_code,
+        manual=manual,
+        other=other,
+        rejected_attempts=int(rejected_attempts),
+        by_verification_method=dict(sorted(by_method.items())),
     )
 
 
@@ -78,10 +152,10 @@ def get_gym_feedback_summary(db: Session, gym_id: UUID) -> GymFeedbackSummary:
 def get_ratings_dashboard(db: Session, gym_id: UUID) -> RatingsDashboard:
     gym_rows = list(db.scalars(select(GymFeedback).where(
         GymFeedback.gym_id == gym_id, GymFeedback.is_active.is_(True),
-    ).order_by(GymFeedback.created_at.desc())).all())
+    ).order_by(GymFeedback.created_at.desc()).limit(500)).all())
     trainer_rows = list(db.scalars(select(TrainerFeedback).where(
         TrainerFeedback.gym_id == gym_id, TrainerFeedback.is_active.is_(True),
-    ).order_by(TrainerFeedback.created_at.desc())).all())
+    ).order_by(TrainerFeedback.created_at.desc()).limit(500)).all())
     member_ids = {row.member_id for row in [*gym_rows, *trainer_rows]}
     trainer_ids = {row.trainer_id for row in trainer_rows}
     members = {row.id: row.member_name for row in db.scalars(select(Member).where(
@@ -146,33 +220,93 @@ def get_ratings_dashboard(db: Session, gym_id: UUID) -> RatingsDashboard:
     )
 
 
-def get_platform_report(db: Session) -> PlatformReport:
+def get_platform_report(db: Session, *, months: int = 6) -> PlatformReport:
     """Build a platform-wide report for the Developer Admin role.
 
     Aggregation is intentionally done in the service layer so the endpoint
     remains portable across PostgreSQL and the SQLite test database.
     """
+    months = min(max(int(months or 6), 1), 24)
     now = datetime.now(UTC)
     start_of_month = datetime(now.year, now.month, 1, tzinfo=UTC)
+    expiring_horizon = now + timedelta(days=7)
     gyms = list(db.scalars(select(Gym).where(Gym.is_active.is_(True))).all())
     gym_ids = {gym.id for gym in gyms}
     users = list(db.scalars(select(User).where(User.is_active.is_(True))).all())
     payments = list(db.scalars(select(Payment).where(Payment.is_active.is_(True), Payment.status == PaymentStatus.PAID.value)).all())
     subscriptions = list(db.scalars(select(Subscription).where(Subscription.gym_id.in_(gym_ids))).all()) if gym_ids else []
+    gym_reviews = (
+        list(db.scalars(select(GymFeedback).where(GymFeedback.gym_id.in_(gym_ids), GymFeedback.is_active.is_(True))).all())
+        if gym_ids
+        else []
+    )
 
     members = [user for user in users if user.role == RoleName.MEMBER.value and user.gym_id in gym_ids]
     owners = [user for user in users if user.role == RoleName.GYM_OWNER.value and user.gym_id in gym_ids]
     trainers = [user for user in users if user.role == RoleName.TRAINER.value and user.gym_id in gym_ids]
-    staff = [user for user in users if user.role in {RoleName.SUB_ADMIN.value, RoleName.RECEPTIONIST.value} and user.gym_id in gym_ids]
+    staff = [user for user in users if user.role == RoleName.RECEPTIONIST.value and user.gym_id in gym_ids]
     active_gym_ids = {gym.id for gym in gyms if gym.status == GymStatus.ACTIVE.value}
     suspended_gym_ids = {gym.id for gym in gyms if gym.status == GymStatus.SUSPENDED.value}
-    free_trial_gyms = {
-        subscription.gym_id for subscription in subscriptions
-        if subscription.gym_id in active_gym_ids
-        and subscription.status in {"trialing", "trial"}
-        and subscription.current_period_ends_at is not None
-        and subscription.current_period_ends_at >= now
-    }
+
+    sub_by_gym: dict[UUID, Subscription] = {}
+    free_trial_gyms: set[UUID] = set()
+    active_paid_gyms: set[UUID] = set()
+    expiring_soon_gyms: set[UUID] = set()
+    saas_mrr_cents = 0
+    for subscription in subscriptions:
+        sub_by_gym[subscription.gym_id] = subscription
+        end = subscription.current_period_ends_at
+        if end is not None and end.tzinfo is None:
+            end = end.replace(tzinfo=UTC)
+        if (
+            subscription.gym_id in active_gym_ids
+            and subscription.status in {"trialing", "trial"}
+            and end is not None
+            and end >= now
+        ):
+            free_trial_gyms.add(subscription.gym_id)
+        if subscription.status == "active" and subscription.gym_id in active_gym_ids:
+            active_paid_gyms.add(subscription.gym_id)
+            saas_mrr_cents += int(subscription.amount_cents or 0)
+        if (
+            subscription.gym_id in active_gym_ids
+            and subscription.status in {"active", "trialing", "trial"}
+            and end is not None
+            and now <= end <= expiring_horizon
+        ):
+            expiring_soon_gyms.add(subscription.gym_id)
+
+    saas_collected_cents_total = 0
+    saas_dues_cents_total = 0
+    for gym in gyms:
+        raw_invoices = (gym.settings or {}).get("software_invoices", [])
+        if isinstance(raw_invoices, list) and raw_invoices:
+            for inv in raw_invoices:
+                if not isinstance(inv, dict):
+                    continue
+                inv_status = str(inv.get("status", "paid")).lower()
+                amount = int(inv.get("amount_cents") or 0)
+                if inv_status == "paid":
+                    saas_collected_cents_total += amount
+                elif inv_status == "unpaid":
+                    saas_dues_cents_total += amount
+        elif gym.id in active_paid_gyms:
+            saas_collected_cents_total += int(sub_by_gym[gym.id].amount_cents or 0)
+
+    conversion_denominator = len(subscriptions)
+    trial_conversion_rate = (
+        round((len(active_paid_gyms) * 100.0) / conversion_denominator, 1)
+        if conversion_denominator
+        else 0.0
+    )
+
+    reviews_by_gym: dict[UUID, list[int]] = defaultdict(list)
+    for row in gym_reviews:
+        reviews_by_gym[row.gym_id].append(int(row.rating))
+    total_reviews = len(gym_reviews)
+    average_platform_rating = (
+        round(sum(int(row.rating) for row in gym_reviews) / total_reviews, 1) if total_reviews else 0.0
+    )
 
     revenue_by_gym: dict[UUID, int] = defaultdict(int)
     revenue_by_month: dict[str, int] = defaultdict(int)
@@ -193,7 +327,7 @@ def get_platform_report(db: Session) -> PlatformReport:
 
     month_points: list[PlatformRevenuePoint] = []
     year, month = now.year, now.month
-    for _ in range(6):
+    for _ in range(months):
         key = f"{year:04d}-{month:02d}"
         month_points.append(PlatformRevenuePoint(period=key, revenue_cents=revenue_by_month.get(key, 0)))
         month -= 1
@@ -206,16 +340,43 @@ def get_platform_report(db: Session) -> PlatformReport:
         member_counts[user.gym_id] += 1
     gym_points = [
         PlatformGymPoint(
-            gym_id=str(gym.id), gym_name=gym.name, status=gym.status,
-            members=member_counts.get(gym.id, 0), revenue_cents=revenue_by_gym.get(gym.id, 0),
+            gym_id=str(gym.id),
+            gym_name=gym.name,
+            status=gym.status,
+            members=member_counts.get(gym.id, 0),
+            revenue_cents=revenue_by_gym.get(gym.id, 0),
+            saas_plan_name=sub_by_gym[gym.id].plan_name if gym.id in sub_by_gym else None,
+            subscription_status=sub_by_gym[gym.id].status if gym.id in sub_by_gym else None,
+            saas_amount_cents=int(sub_by_gym[gym.id].amount_cents or 0) if gym.id in sub_by_gym else 0,
+            average_rating=(
+                round(sum(reviews_by_gym[gym.id]) / len(reviews_by_gym[gym.id]), 1)
+                if reviews_by_gym.get(gym.id)
+                else 0.0
+            ),
+            review_count=len(reviews_by_gym.get(gym.id, [])),
         )
         for gym in sorted(gyms, key=lambda item: (revenue_by_gym.get(item.id, 0), member_counts.get(item.id, 0)), reverse=True)
     ]
 
     return PlatformReport(
-        total_gyms=len(gyms), active_gyms=len(active_gym_ids), suspended_gyms=len(suspended_gym_ids),
-        free_trial_gyms=len(free_trial_gyms), total_members=len(members), active_members=len(members),
-        total_gym_owners=len(owners), total_trainers=len(trainers), total_staff=len(staff),
-        revenue_cents_total=total_revenue, revenue_cents_this_month=this_month_revenue,
-        revenue_by_month=month_points, gyms=gym_points,
+        total_gyms=len(gyms),
+        active_gyms=len(active_gym_ids),
+        suspended_gyms=len(suspended_gym_ids),
+        free_trial_gyms=len(free_trial_gyms),
+        total_members=len(members),
+        active_members=len(members),
+        total_gym_owners=len(owners),
+        total_trainers=len(trainers),
+        total_staff=len(staff),
+        revenue_cents_total=total_revenue,
+        revenue_cents_this_month=this_month_revenue,
+        saas_mrr_cents=saas_mrr_cents,
+        saas_collected_cents_total=saas_collected_cents_total,
+        saas_dues_cents_total=saas_dues_cents_total,
+        trial_conversion_rate=trial_conversion_rate,
+        expiring_soon_gyms=len(expiring_soon_gyms),
+        average_platform_rating=average_platform_rating,
+        total_reviews=total_reviews,
+        revenue_by_month=month_points,
+        gyms=gym_points,
     )

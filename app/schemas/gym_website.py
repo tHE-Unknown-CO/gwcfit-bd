@@ -148,6 +148,7 @@ class GymWebsiteRead(BaseModel):
     owners: list[WebsitePerson] = Field(default_factory=list)
     membership_plans: list[WebsiteMembershipPlan] = Field(default_factory=list)
     ratings: WebsiteRatingSummary = Field(default_factory=WebsiteRatingSummary)
+    prices_unlocked: bool = False
 
 
 class GymWebsiteEditorRead(BaseModel):

@@ -44,7 +44,7 @@ def enqueue_event(db, *, event_key: str, event_type: str, gym_id: UUID | None,
         raise ValueError("Invalid notification audience")
     if gym_id is not None and "super_admin" in roles:
         raise ValueError("Platform and gym audiences must be separate events")
-    if any(role in roles for role in ("receptionist", "sub_admin")) and permission is None:
+    if any(role in roles for role in ("receptionist",)) and permission is None:
         raise ValueError("Staff audiences require an explicit permission")
     if any(role in roles for role in ("member", "trainer")) and member_id is None:
         raise ValueError("Member and trainer recipients require a member assignment")
@@ -149,3 +149,123 @@ def expire_history(db, retention_days):
         ~pending.exists(), Notification.payload["push_pending"].as_boolean().is_not(True))
         .values(is_active=False, updated_at=datetime.now(UTC)))
     db.commit()
+
+
+def _format_money_label(amount_cents: int, currency: str) -> str:
+    code = (currency or "INR").upper()
+    symbols = {"INR": "₹", "USD": "$", "EUR": "€", "GBP": "£"}
+    major = amount_cents / 100
+    formatted_num = f"{int(major):,}" if amount_cents % 100 == 0 else f"{major:,.2f}"
+    prefix = symbols.get(code)
+    return f"{prefix}{formatted_num}" if prefix else f"{code} {formatted_num}"
+
+
+def get_gym_payment_review_recipients(db, gym_id: UUID) -> list[User]:
+    """Return active gym owners and staff authorized to review/manage payments."""
+    candidates = list(
+        db.scalars(
+            select(User).where(
+                User.gym_id == gym_id,
+                User.is_active.is_(True),
+                User.role.in_(
+                    (
+                        RoleName.GYM_OWNER.value,
+                        RoleName.RECEPTIONIST.value,
+                    )
+                ),
+            )
+        ).all()
+    )
+    return [
+        u
+        for u in candidates
+        if u.role == RoleName.GYM_OWNER.value or has_permission(u, PermissionCode.MANAGE_PAYMENTS)
+    ]
+
+
+def notify_payment_approval_requested(
+    db,
+    *,
+    gym_id: UUID,
+    member_name: str,
+    plan_name: str,
+    amount_cents: int,
+    currency: str,
+    payment_id: UUID | None = None,
+    reference: str | None = None,
+    source: str = "invitation_checkout",
+    actor_id: UUID | None = None,
+) -> list[UUID]:
+    """Insert immediate in-app + push-pending notifications for the gym owner & payment staff."""
+    recipients = get_gym_payment_review_recipients(db, gym_id)
+    if not recipients:
+        return []
+
+    clean_member = (member_name or "A new member").strip()
+    clean_plan = (plan_name or "Membership").strip()
+    amount_label = _format_money_label(max(0, int(amount_cents or 0)), currency)
+
+    if source == "manual_qr":
+        title = "New payment verification request"
+        ref_part = f" (Ref: {reference})" if reference else ""
+        body = (
+            f"{clean_member} submitted a UPI/QR payment of {amount_label} for {clean_plan}{ref_part}. "
+            "Review and approve under Payments."
+        )
+    else:
+        title = "New member awaiting payment approval"
+        price_part = f" ({amount_label})" if amount_cents and amount_cents > 0 else ""
+        body = (
+            f"{clean_member} created a profile for {clean_plan}{price_part} and is pending payment & approval. "
+            "Review and activate under Payments."
+        )
+
+    recipient_ids: list[UUID] = []
+    for recipient in recipients:
+        db.add(
+            Notification(
+                id=uuid4(),
+                gym_id=gym_id,
+                user_id=recipient.id,
+                title=title[:180],
+                body=body[:1200],
+                channel="in_app",
+                payload={
+                    "category": "payment_approval",
+                    "event_type": "payment_approval_requested",
+                    "route": "Payments",
+                    "resource_id": str(payment_id) if payment_id else None,
+                    "important": True,
+                    "push_pending": True,
+                    "source": source,
+                },
+                is_active=True,
+                created_by=actor_id,
+                updated_by=actor_id,
+            )
+        )
+        recipient_ids.append(recipient.id)
+    return recipient_ids
+
+
+def publish_notifications_live(request, recipient_ids: list[UUID]) -> None:
+    """Best-effort live WebSocket wakeup for connected gym owners/staff."""
+    if not request or not recipient_ids:
+        return
+    hub = getattr(getattr(request, "app", None), "state", None)
+    notification_hub = getattr(hub, "notification_hub", None)
+    if notification_hub is None or not hasattr(notification_hub, "publish"):
+        return
+    for uid in recipient_ids:
+        try:
+            notification_hub.publish(str(uid))
+        except Exception:
+            pass
+
+
+def publish_gym_payment_reviewers_live(db, request, gym_id: UUID | None) -> None:
+    """Publish live notification refresh to all payment reviewers of a gym."""
+    if not request or gym_id is None:
+        return
+    recipients = get_gym_payment_review_recipients(db, gym_id)
+    publish_notifications_live(request, [u.id for u in recipients])

@@ -59,3 +59,15 @@ class Member(TenantMixin, EnterpriseMixin, Base):
         if membership_plan is None or membership_plan.gym_id != self.gym_id:
             return None
         return membership_plan.name
+
+    @property
+    def gender(self) -> str | None:
+        extra = self.extra_data if isinstance(self.extra_data, dict) else {}
+        raw = str(extra.get("gender") or "").strip().lower()
+        if not raw:
+            return None
+        if raw.startswith("f") or raw in {"woman", "female"}:
+            return "Female"
+        if raw.startswith("m") or raw in {"man", "male"}:
+            return "Male"
+        return str(extra.get("gender")).strip() or None

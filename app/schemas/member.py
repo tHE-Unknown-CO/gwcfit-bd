@@ -1,9 +1,22 @@
 from datetime import UTC, date, datetime
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from app.schemas.common import EnterpriseRead
+
+
+def normalize_member_gender(value: str | None) -> str | None:
+    if value is None:
+        return None
+    raw = str(value).strip().lower()
+    if not raw:
+        return None
+    if raw in {"male", "m", "man"}:
+        return "Male"
+    if raw in {"female", "f", "woman"}:
+        return "Female"
+    raise ValueError("Gender must be either Male or Female.")
 
 
 class MemberCreate(BaseModel):
@@ -12,6 +25,7 @@ class MemberCreate(BaseModel):
     last_name: str = Field(min_length=1, max_length=120)
     email: EmailStr | None = None
     phone: str | None = Field(default=None, max_length=40)
+    gender: str | None = Field(default=None, max_length=20)
     status: str = Field(default="active", max_length=40)
     trainer_id: UUID | None = None
     membership_plan_id: UUID | None = None
@@ -21,12 +35,18 @@ class MemberCreate(BaseModel):
     emergency_contact: dict = Field(default_factory=dict)
     extra_data: dict = Field(default_factory=dict)
 
+    @field_validator("gender")
+    @classmethod
+    def _validate_gender(cls, value: str | None) -> str | None:
+        return normalize_member_gender(value)
+
 
 class MemberUpdate(BaseModel):
     first_name: str | None = Field(default=None, min_length=1, max_length=120)
     last_name: str | None = Field(default=None, min_length=1, max_length=120)
     email: EmailStr | None = None
     phone: str | None = Field(default=None, max_length=40)
+    gender: str | None = Field(default=None, max_length=20)
     status: str | None = Field(default=None, max_length=40)
     trainer_id: UUID | None = None
     membership_plan_id: UUID | None = None
@@ -34,6 +54,11 @@ class MemberUpdate(BaseModel):
     membership_ends_at: date | None = None
     emergency_contact: dict | None = None
     extra_data: dict | None = None
+
+    @field_validator("gender")
+    @classmethod
+    def _validate_gender(cls, value: str | None) -> str | None:
+        return normalize_member_gender(value)
 
 
 class MemberRead(EnterpriseRead):
@@ -51,6 +76,7 @@ class MemberRead(EnterpriseRead):
     last_name: str
     email: str | None
     phone: str | None
+    gender: str | None = None
     status: str
     joined_at: datetime
     membership_starts_at: date | None

@@ -4,7 +4,7 @@ import time
 from datetime import UTC, datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status, WebSocket, WebSocketDisconnect
 from fastapi.security import HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
 from sqlalchemy import false, select, func, text
@@ -15,10 +15,22 @@ from app.database.session import SessionLocal
 from app.auth.jwt import decode_token
 from app.core.config import get_settings
 from app.dependencies.auth import get_current_user
+from app.models.billing import Subscription
+from app.models.enums import GymStatus, RoleName
+from app.models.gym import Gym
 from app.models.notification import Notification, NotificationDelivery, NotificationPreference
 from app.models.audit import AuditLog
 from app.models.user import User
-from app.schemas.notifications import DeliveryReview, NotificationRead, PushDevice, NotificationPreferenceUpdate
+from app.schemas.notifications import (
+    BroadcastNotificationRequest,
+    BroadcastNotificationResponse,
+    DeliveryReview,
+    NotificationBulkDeleteRequest,
+    NotificationBulkDeleteResponse,
+    NotificationPreferenceUpdate,
+    NotificationRead,
+    PushDevice,
+)
 from app.dependencies.permissions import require_super_admin
 from app.services.platform_notifications import sync_platform_notifications
 from app.services.notification_service import trainer_notification_scope
@@ -279,6 +291,36 @@ def clear_all_notifications(
     return {"status": "cleared", "cleared_count": len(items)}
 
 
+@router.post("/delete-selected", response_model=NotificationBulkDeleteResponse)
+def delete_selected_notifications(
+    payload: NotificationBulkDeleteRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> NotificationBulkDeleteResponse:
+    unique_ids = list(dict.fromkeys(payload.notification_ids))
+    now = datetime.now(UTC)
+    items = db.scalars(select(Notification).where(
+        Notification.id.in_(unique_ids),
+        Notification.user_id == current_user.id,
+        Notification.is_active.is_(True),
+        _scope(current_user),
+        trainer_notification_scope(current_user),
+    )).all()
+    deleted_ids: list[UUID] = []
+    for item in items:
+        item.is_active = False
+        item.read_at = item.read_at or now
+        item.payload = {**(item.payload or {}), "push_pending": False}
+        item.updated_by = current_user.id
+        deleted_ids.append(item.id)
+    db.commit()
+    return NotificationBulkDeleteResponse(
+        status="deleted",
+        deleted_count=len(deleted_ids),
+        deleted_ids=deleted_ids,
+    )
+
+
 @router.delete("/{notification_id}")
 def dismiss_notification(
     notification_id: UUID,
@@ -322,3 +364,95 @@ def mark_notification_read(
     db.commit()
     db.refresh(notification)
     return _read(notification)
+
+
+@router.post("/broadcast", response_model=BroadcastNotificationResponse, status_code=201)
+def broadcast_platform_announcement(
+    payload: BroadcastNotificationRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_super_admin),
+) -> BroadcastNotificationResponse:
+    roles = [RoleName.GYM_OWNER.value]
+    if payload.include_staff:
+        roles.extend([RoleName.RECEPTIONIST.value, RoleName.TRAINER.value])
+
+    target_gym_ids: list[UUID] | None = None
+    if payload.audience == "gym":
+        gym = db.scalar(select(Gym).where(Gym.id == payload.gym_id, Gym.is_active.is_(True)))
+        if gym is None:
+            raise HTTPException(status_code=404, detail="Target gym was not found.")
+        target_gym_ids = [gym.id]
+    elif payload.audience == "active_owners":
+        target_gym_ids = list(
+            db.scalars(
+                select(Gym.id).where(Gym.is_active.is_(True), Gym.status == GymStatus.ACTIVE.value)
+            ).all()
+        )
+    elif payload.audience == "trial_owners":
+        target_gym_ids = list(
+            db.scalars(
+                select(Subscription.gym_id).where(Subscription.status.in_(["trialing", "trial"]))
+            ).all()
+        )
+
+    stmt = select(User).where(User.is_active.is_(True), User.role.in_(roles))
+    if target_gym_ids is not None:
+        if not target_gym_ids:
+            return BroadcastNotificationResponse(
+                recipients_count=0,
+                message="No matching recipients found for this audience.",
+            )
+        stmt = stmt.where(User.gym_id.in_(target_gym_ids))
+
+    recipients = list(db.scalars(stmt).all())
+    for recipient in recipients:
+        db.add(
+            Notification(
+                gym_id=recipient.gym_id,
+                user_id=recipient.id,
+                title=payload.title[:180],
+                body=payload.body[:1200],
+                channel="in_app",
+                payload={
+                    "category": "announcement",
+                    "route": "Notifications",
+                    "important": payload.important,
+                    "push_pending": True,
+                },
+                created_by=actor.id,
+                updated_by=actor.id,
+            )
+        )
+
+    db.add(
+        AuditLog(
+            gym_id=payload.gym_id if payload.audience == "gym" else None,
+            actor_user_id=actor.id,
+            action="notification.broadcast_sent",
+            resource_type="notification",
+            extra_data={
+                "audience": payload.audience,
+                "include_staff": payload.include_staff,
+                "recipients_count": len(recipients),
+                "title": payload.title[:120],
+            },
+            created_by=actor.id,
+            updated_by=actor.id,
+        )
+    )
+    db.commit()
+
+    hub = getattr(getattr(request, "app", None), "state", None)
+    notification_hub = getattr(hub, "notification_hub", None)
+    if notification_hub is not None and hasattr(notification_hub, "publish"):
+        for recipient in recipients:
+            try:
+                notification_hub.publish(str(recipient.id))
+            except Exception:
+                pass
+
+    return BroadcastNotificationResponse(
+        recipients_count=len(recipients),
+        message=f"Announcement sent to {len(recipients)} recipient{'s' if len(recipients) == 1 else ''}.",
+    )

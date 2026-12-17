@@ -20,6 +20,7 @@ router = APIRouter(prefix="/membership-plans", tags=["membership plans"])
 
 @router.get("", response_model=list[MembershipPlanRead])
 def list_membership_plans(
+    gym_id_filter: UUID | None = Query(default=None, alias="gym_id"),
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -27,13 +28,10 @@ def list_membership_plans(
     _: User = Depends(require_permission(PermissionCode.MANAGE_MEMBERSHIP_PLANS)),
 ):
     if gym_id is None:
-        statement = (
-            select(MembershipPlan)
-            .where(MembershipPlan.is_active.is_(True))
-            .order_by(MembershipPlan.created_at.desc())
-            .offset(skip)
-            .limit(min(limit, 200))
-        )
+        statement = select(MembershipPlan).where(MembershipPlan.is_active.is_(True))
+        if gym_id_filter is not None:
+            statement = statement.where(MembershipPlan.gym_id == gym_id_filter)
+        statement = statement.order_by(MembershipPlan.created_at.desc()).offset(skip).limit(min(limit, 200))
         return list(db.scalars(statement).all())
     return TenantRepository(MembershipPlan, db, gym_id).list(skip=skip, limit=limit)
 

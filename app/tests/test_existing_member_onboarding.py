@@ -100,7 +100,11 @@ def test_existing_member_invitation_flow(db_session):
 
     # 2. Receipt scan simulation
     scan_resp = onboarding_service.scan_receipt(
-        ReceiptScanRequest(ocr_text="Payment of $120.00 on 2026-01-15 for Gold Annual membership valid until 2027-01-15")
+        db_session,
+        ReceiptScanRequest(
+            invitation_token=invite_resp.token,
+            ocr_text="Payment of $120.00 on 2026-01-15 for Gold Annual membership valid until 2027-01-15",
+        ),
     )
     assert scan_resp.extracted_amount_cents == 12000
     assert scan_resp.extracted_join_date == date(2026, 1, 15)
@@ -292,7 +296,7 @@ def test_api_endpoints_via_testclient(db_session):
     # 2. POST /api/v1/invitations/claims/scan-receipt
     scan_res = client.post(
         "/api/v1/invitations/claims/scan-receipt",
-        json={"ocr_text": "Receipt for $60.00 on 2026-03-01 valid until 2026-09-01 Monthly"},
+        json={"invitation_token": invite_token, "ocr_text": "Receipt for $60.00 on 2026-03-01 valid until 2026-09-01 Monthly"},
     )
     assert scan_res.status_code == 200
     assert scan_res.json()["extracted_amount_cents"] == 6000

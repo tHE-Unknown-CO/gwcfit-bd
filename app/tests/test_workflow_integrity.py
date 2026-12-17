@@ -21,8 +21,10 @@ def test_writes_reject_members_outside_current_gym(route, payload):
     db = FakeSession(scalar_results=[None])
     with client_as(make_user(RoleName.GYM_OWNER, gym_id=gym_id), db) as client:
         response = client.post(f"/api/v1/{route}", json={"member_id": str(uuid4()), **payload})
-    assert response.status_code == 400
-    assert response.json()["detail"] == "Member must belong to the current gym."
+    expected = 404 if route == "attendance" else 400
+    assert response.status_code == expected
+    expected_detail = "Member not found" if route == "attendance" else "Member must belong to the current gym."
+    assert response.json()["detail"] == expected_detail
     assert db.added == []
     assert not db.committed
 

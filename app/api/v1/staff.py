@@ -17,7 +17,6 @@ GYM_USER_ROLES = (
     RoleName.MEMBER,
     RoleName.TRAINER,
     RoleName.RECEPTIONIST,
-    RoleName.SUB_ADMIN,
 )
 
 

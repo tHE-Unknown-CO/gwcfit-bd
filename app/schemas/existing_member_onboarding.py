@@ -1,8 +1,25 @@
 from datetime import date, datetime
 from typing import Literal
+from urllib.parse import urlparse
 from uuid import UUID
 
 from pydantic import BaseModel, EmailStr, Field, field_validator
+
+
+def _validate_safe_receipt_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 1000:
+        raise ValueError("Receipt URL must be at most 1000 characters.")
+    if cleaned.startswith("/") and not cleaned.startswith("//"):
+        return cleaned
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("Receipt URL must use http://, https://, or a safe relative path.")
+    return cleaned
 
 
 class ExistingMemberInviteCreateRequest(BaseModel):
@@ -42,8 +59,14 @@ class ExistingMemberInviteResponse(BaseModel):
 
 
 class ReceiptScanRequest(BaseModel):
-    receipt_url: str | None = None
-    ocr_text: str | None = None
+    invitation_token: str = Field(min_length=20, max_length=500)
+    receipt_url: str | None = Field(default=None, max_length=1000)
+    ocr_text: str | None = Field(default=None, max_length=10000)
+
+    @field_validator("receipt_url")
+    @classmethod
+    def validate_receipt_url(cls, v: str | None) -> str | None:
+        return _validate_safe_receipt_url(v)
 
 
 class ReceiptScanResponse(BaseModel):
@@ -61,14 +84,19 @@ class ExistingMemberClaimSubmitRequest(BaseModel):
     phone: str = Field(min_length=7, max_length=40)
     password: str = Field(min_length=8, max_length=72)
     membership_plan_id: UUID | None = None
-    original_join_date: date
-    claimed_expiry_date: date
+    original_join_date: date | None = None
+    claimed_expiry_date: date | None = None
     amount_paid_cents: int = Field(default=0, ge=0)
-    currency: str = Field(default="USD", max_length=3)
+    currency: str = Field(default="INR", max_length=3)
     has_receipt: bool = False
-    receipt_url: str | None = None
+    receipt_url: str | None = Field(default=None, max_length=1000)
     member_notes: str | None = Field(default=None, max_length=1000)
     extracted_data: dict = Field(default_factory=dict)
+
+    @field_validator("receipt_url")
+    @classmethod
+    def validate_receipt_url(cls, v: str | None) -> str | None:
+        return _validate_safe_receipt_url(v)
 
 
 class ExistingMemberClaimRead(BaseModel):
@@ -124,6 +152,11 @@ class ExistingMemberClaimUpdateRequest(BaseModel):
     claimed_expiry_date: date | None = None
     amount_paid_cents: int | None = Field(default=None, ge=0)
     has_receipt: bool | None = None
-    receipt_url: str | None = None
+    receipt_url: str | None = Field(default=None, max_length=1000)
     member_notes: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("receipt_url")
+    @classmethod
+    def validate_receipt_url(cls, v: str | None) -> str | None:
+        return _validate_safe_receipt_url(v)
 

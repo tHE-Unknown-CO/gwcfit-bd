@@ -321,6 +321,85 @@ def test_security_events_and_revoke_other_sessions():
         app.dependency_overrides.clear()
 
 
+def test_security_events_deduplicates_same_device_and_handles_revocation():
+    gym_id = uuid.uuid4()
+    owner = make_test_owner(gym_id=gym_id)
+
+    now = datetime.now(UTC)
+    win_chrome_latest = LoginEvent(
+        id=uuid.uuid4(),
+        email=owner.email.lower(),
+        user_id=owner.id,
+        ip_address="192.168.1.10",
+        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        success=True,
+        created_at=now,
+    )
+    win_chrome_older = LoginEvent(
+        id=uuid.uuid4(),
+        email=owner.email.lower(),
+        user_id=owner.id,
+        ip_address="192.168.1.10",
+        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        success=True,
+        created_at=now,
+    )
+    iphone_other = LoginEvent(
+        id=uuid.uuid4(),
+        email=owner.email.lower(),
+        user_id=owner.id,
+        ip_address="192.168.1.25",
+        user_agent="Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X)",
+        success=True,
+        created_at=now,
+    )
+    # Call 1: no revocation yet, 3 login events across 2 unique devices
+    # Call 2: revocation timestamp present, no logins after revocation
+    fake_db = FakeSession(
+        scalar_results=[None, now],
+        scalars_results=[[win_chrome_latest, win_chrome_older, iphone_other], []],
+    )
+
+    def override_get_db():
+        yield fake_db
+
+    def override_get_current_user():
+        return owner
+
+    def override_get_current_gym_id():
+        return gym_id
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_user] = override_get_current_user
+    app.dependency_overrides[get_current_gym_id] = override_get_current_gym_id
+
+    try:
+        client = TestClient(app)
+        res = client.get(
+            "/api/v1/auth/security-events",
+            headers={"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"},
+        )
+        assert res.status_code == 200
+        events = res.json()
+        assert len(events) == 2
+        assert events[0]["device_name"] == "Windows PC • Chrome"
+        assert events[0]["is_current"] is True
+        assert events[1]["device_name"] == "iPhone • iOS"
+        assert events[1]["is_current"] is False
+
+        res_after_revoke = client.get(
+            "/api/v1/auth/security-events",
+            headers={"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"},
+        )
+        assert res_after_revoke.status_code == 200
+        revoked_events = res_after_revoke.json()
+        assert len(revoked_events) == 1
+        assert revoked_events[0]["device_name"] == "Windows PC • Chrome"
+        assert revoked_events[0]["is_current"] is True
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_gym_subscription_and_support_tickets():
     gym_id = uuid.uuid4()
     owner = make_test_owner(gym_id=gym_id)

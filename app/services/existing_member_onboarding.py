@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 from app.auth.passwords import hash_password, hash_token
 from app.models.audit import AuditLog
 from app.models.billing import Payment
-from app.models.enums import GymStatus, RoleName
+from app.models.enums import GymStatus, PermissionCode, RoleName
+from app.permissions.rbac import has_permission
 from app.models.existing_member_claim import ExistingMemberClaim
 from app.models.gym import Gym
 from app.models.invitation import Invitation
@@ -31,6 +32,8 @@ from app.schemas.existing_member_onboarding import (
 )
 from app.services import invitations as invitation_service
 from app.services.auth import _issue_tokens, _public_user, _split_member_name
+from app.services.notification_service import notify_payment_approval_requested
+from app.services.nutrition_engine import auto_assign_default_diet_plan
 
 
 def _now() -> datetime:
@@ -38,13 +41,18 @@ def _now() -> datetime:
 
 
 def _require_gym_scope(actor: User) -> UUID:
-    if actor.role != RoleName.GYM_OWNER.value and actor.role != RoleName.SUPER_ADMIN.value:
+    allowed = actor.role in {
+        RoleName.GYM_OWNER.value,
+        RoleName.RECEPTIONIST.value,
+        RoleName.SUPER_ADMIN.value,
+    } or has_permission(actor, PermissionCode.MANAGE_MEMBERS) or has_permission(actor, PermissionCode.MANAGE_PAYMENTS)
+    if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only a gym owner or administrator can perform this action.",
+            detail="Only a gym owner or receptionist can perform this action.",
         )
-    if actor.role == RoleName.GYM_OWNER.value and actor.gym_id is None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Gym owner account is not assigned to a gym.")
+    if actor.gym_id is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Account is not assigned to a gym.")
     return actor.gym_id
 
 
@@ -113,7 +121,16 @@ def bulk_create_existing_member_invitations(
     return results
 
 
-def scan_receipt(payload: ReceiptScanRequest) -> ReceiptScanResponse:
+def scan_receipt(db: Session, payload: ReceiptScanRequest) -> ReceiptScanResponse:
+    invitation = invitation_service.get_valid_invitation(db, payload.invitation_token, lock=False)
+    if invitation.role != RoleName.MEMBER.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invitation is not valid for a member account.")
+    if getattr(invitation, "invitation_type", "standard") != "existing_member":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This invitation token is not designated for existing member onboarding.",
+        )
+
     text = (payload.ocr_text or payload.receipt_url or "").strip()
     extracted_join: date | None = None
     extracted_expiry: date | None = None
@@ -197,6 +214,7 @@ def submit_claim(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This mobile number is already registered.")
 
     # Validate plan if chosen
+    plan: MembershipPlan | None = None
     if payload.membership_plan_id:
         plan = db.scalar(
             select(MembershipPlan).where(
@@ -208,9 +226,27 @@ def submit_claim(
         if plan is None:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected membership plan was not found.")
 
+    # Auto-derive dates from selected plan when member does not supply manual dates.
+    # Gym owner or receptionist sets the final gym start date and approves activation.
+    today = date.today()
+    resolved_join_date = payload.original_join_date or today
+    if payload.claimed_expiry_date is not None:
+        resolved_expiry_date = payload.claimed_expiry_date
+    elif plan is not None and plan.duration_days > 0:
+        resolved_expiry_date = resolved_join_date + timedelta(days=max(1, plan.duration_days) - 1)
+    else:
+        resolved_expiry_date = resolved_join_date + timedelta(days=29)
+
     # Validate dates
-    if payload.claimed_expiry_date < payload.original_join_date:
+    if resolved_expiry_date < resolved_join_date:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Expiry date cannot be earlier than joining date.")
+
+    resolved_amount_cents = (
+        payload.amount_paid_cents
+        if payload.amount_paid_cents > 0 or plan is None
+        else plan.price_cents
+    )
+    resolved_currency = plan.currency if plan is not None else payload.currency
 
     # Create User account
     user = User(
@@ -224,20 +260,67 @@ def submit_claim(
     db.add(user)
     db.flush()
 
+    # Create or link a pending_payment Member profile so the new member can log in,
+    # stay locked until payment & owner/reception approval, and pay via Gym QR checkout.
+    linked_member: Member | None = None
+    invited_member_id = getattr(invitation, "existing_member_id", None)
+    if invited_member_id is not None:
+        linked_member = db.scalar(
+            select(Member).where(Member.id == invited_member_id, Member.gym_id == gym.id)
+        )
+    if linked_member is None:
+        linked_member = db.scalar(
+            select(Member).where(
+                Member.gym_id == gym.id,
+                Member.user_id.is_(None),
+                or_(Member.phone == clean_phone, Member.email == clean_email),
+            )
+        )
+    if linked_member is None:
+        first_name, last_name = _split_member_name(payload.full_name)
+        linked_member = Member(
+            gym_id=gym.id,
+            user_id=user.id,
+            member_code=f"MBR-{user.id.hex.upper()}",
+            first_name=first_name,
+            last_name=last_name,
+            email=clean_email,
+            phone=clean_phone,
+            membership_plan_id=payload.membership_plan_id,
+            status="pending_payment",
+            joined_at=datetime.now(UTC),
+            membership_starts_at=None,
+            membership_ends_at=None,
+            emergency_contact={},
+            extra_data={"onboarding_channel": "invitation_pending_approval"},
+            created_by=user.id,
+            updated_by=user.id,
+        )
+        db.add(linked_member)
+        db.flush()
+        auto_assign_default_diet_plan(db, linked_member, gym=gym, actor_id=user.id, commit=False)
+    else:
+        linked_member.user_id = user.id
+        linked_member.membership_plan_id = payload.membership_plan_id or linked_member.membership_plan_id
+        linked_member.status = "pending_payment"
+        linked_member.membership_starts_at = None
+        linked_member.membership_ends_at = None
+        linked_member.updated_by = user.id
+
     # Create Claim
     claim = ExistingMemberClaim(
         gym_id=gym.id,
         invitation_id=invitation.id,
         user_id=user.id,
-        member_id=getattr(invitation, "existing_member_id", None),
+        member_id=linked_member.id,
         claimed_name=payload.full_name.strip(),
         claimed_phone=clean_phone,
         claimed_email=clean_email,
         membership_plan_id=payload.membership_plan_id,
-        original_join_date=payload.original_join_date,
-        claimed_expiry_date=payload.claimed_expiry_date,
-        amount_paid_cents=payload.amount_paid_cents,
-        currency=payload.currency,
+        original_join_date=resolved_join_date,
+        claimed_expiry_date=resolved_expiry_date,
+        amount_paid_cents=resolved_amount_cents,
+        currency=resolved_currency,
         has_receipt=payload.has_receipt,
         receipt_url=payload.receipt_url,
         extracted_data=payload.extracted_data,
@@ -248,6 +331,43 @@ def submit_claim(
     )
     db.add(claim)
     db.flush()
+
+    pending_payment: Payment | None = None
+    if plan is not None:
+        pending_payment = Payment(
+            gym_id=gym.id,
+            member_id=linked_member.id,
+            membership_plan_id=plan.id,
+            amount_cents=resolved_amount_cents,
+            currency=resolved_currency,
+            method="invitation_checkout",
+            status="pending",
+            provider_reference=f"ONB-{claim.id.hex[:10].upper()}",
+            extra_data={
+                "source": "member_onboarding",
+                "claim_id": str(claim.id),
+                "plan_name": plan.name,
+                "duration_days": plan.duration_days,
+                "gym_timezone": getattr(gym, "timezone", None) or "UTC",
+            },
+            created_by=user.id,
+            updated_by=user.id,
+        )
+        db.add(pending_payment)
+        db.flush()
+
+    notify_payment_approval_requested(
+        db,
+        gym_id=gym.id,
+        member_name=payload.full_name.strip(),
+        plan_name=plan.name if plan is not None else "Gym Membership",
+        amount_cents=resolved_amount_cents,
+        currency=resolved_currency,
+        payment_id=pending_payment.id if pending_payment is not None else None,
+        reference=pending_payment.provider_reference if pending_payment is not None else None,
+        source="invitation_checkout",
+        actor_id=user.id,
+    )
 
     invitation_service.mark_consumed(db, invitation, user)
 
@@ -271,7 +391,7 @@ def submit_claim(
     db.refresh(claim)
     db.refresh(user)
 
-    auth_resp = AuthResponse(user=_public_user(user), tokens=tokens)
+    auth_resp = AuthResponse(user=_public_user(user, db=db), tokens=tokens)
     claim_read = ExistingMemberClaimRead.model_validate(claim)
     claim_read.gym_name = gym.name
     claim_read.membership_plan_name = claim.plan_name
@@ -354,20 +474,8 @@ def review_claim(
     if payload.decision == "approve":
         verified_plan_id = payload.verified_plan_id or claim.membership_plan_id
         verified_join_date = payload.verified_join_date or claim.original_join_date
-        verified_expiry_date = payload.verified_expiry_date or claim.claimed_expiry_date
-        verified_amount_cents = (
-            payload.verified_amount_cents
-            if payload.verified_amount_cents is not None
-            else claim.amount_paid_cents
-        )
 
-        if verified_expiry_date < verified_join_date:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Verified expiry date cannot be earlier than joining date.",
-            )
-
-        # Plan check
+        # Plan check — strictly scoped to this gym to prevent cross-tenant plan injection
         plan: MembershipPlan | None = None
         if verified_plan_id:
             plan = db.scalar(
@@ -375,6 +483,35 @@ def review_claim(
                     MembershipPlan.id == verified_plan_id,
                     MembershipPlan.gym_id == gym_id,
                 )
+            )
+            if plan is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Verified membership plan was not found in this gym.",
+                )
+
+        # Auto-calculate expiry from the staff-selected start date or changed plan when not explicitly overridden
+        staff_changed_start = payload.verified_join_date is not None
+        staff_changed_plan = (
+            payload.verified_plan_id is not None and payload.verified_plan_id != claim.membership_plan_id
+        )
+        if payload.verified_expiry_date is not None:
+            verified_expiry_date = payload.verified_expiry_date
+        elif (staff_changed_start or staff_changed_plan) and plan is not None and plan.duration_days > 0:
+            verified_expiry_date = verified_join_date + timedelta(days=max(1, plan.duration_days) - 1)
+        else:
+            verified_expiry_date = claim.claimed_expiry_date
+
+        verified_amount_cents = (
+            payload.verified_amount_cents
+            if payload.verified_amount_cents is not None
+            else (plan.price_cents if plan is not None and claim.amount_paid_cents <= 0 else claim.amount_paid_cents)
+        )
+
+        if verified_expiry_date < verified_join_date:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Verified expiry date cannot be earlier than joining date.",
             )
 
         # Calculate remaining validity:
@@ -430,6 +567,7 @@ def review_claim(
             )
             db.add(member)
             db.flush()
+            auto_assign_default_diet_plan(db, member, actor_id=actor.id, commit=False)
         else:
             member.user_id = claim.user_id
             member.membership_plan_id = verified_plan_id
@@ -439,27 +577,54 @@ def review_claim(
             member.status = member_status
             member.updated_by = actor.id
 
-        # Record historical payment to separate from newly collected payments and prevent duplicate collection
-        historical_payment = Payment(
-            gym_id=gym_id,
-            member_id=member.id,
-            membership_plan_id=verified_plan_id,
-            amount_cents=verified_amount_cents,
-            currency=plan.currency if plan else claim.currency,
-            method="historical_claim",
-            status="paid",
-            provider_reference=f"HIST-{claim.id.hex[:12].upper()}",
-            paid_at=join_dt,
-            extra_data={
-                "historical_claim_id": str(claim.id),
-                "verified_by": str(actor.id),
-                "has_receipt": claim.has_receipt,
-                "notes": "Verified historical membership onboarding claim",
-            },
-            created_by=actor.id,
-            updated_by=actor.id,
+        # Convert any pending onboarding payment request in place so Payment verification requests
+        # clears immediately without duplicating collection records.
+        existing_pending = db.scalar(
+            select(Payment)
+            .where(
+                Payment.gym_id == gym_id,
+                Payment.member_id == member.id,
+                Payment.is_active.is_(True),
+                Payment.method == "invitation_checkout",
+                Payment.status == "pending",
+            )
+            .order_by(Payment.created_at.desc())
         )
-        db.add(historical_payment)
+        historical_extra = {
+            "historical_claim_id": str(claim.id),
+            "verified_by": str(actor.id),
+            "has_receipt": claim.has_receipt,
+            "plan_name": plan.name if plan else "Membership",
+            "start_date": verified_join_date.isoformat(),
+            "expiry_date": verified_expiry_date.isoformat(),
+            "notes": "Verified historical membership onboarding claim",
+        }
+        if existing_pending is not None:
+            existing_pending.membership_plan_id = verified_plan_id
+            existing_pending.amount_cents = verified_amount_cents
+            existing_pending.currency = plan.currency if plan else claim.currency
+            existing_pending.method = "historical_claim"
+            existing_pending.status = "paid"
+            existing_pending.provider_reference = f"HIST-{claim.id.hex[:12].upper()}"
+            existing_pending.paid_at = join_dt
+            existing_pending.extra_data = {**(existing_pending.extra_data or {}), **historical_extra}
+            existing_pending.updated_by = actor.id
+        else:
+            historical_payment = Payment(
+                gym_id=gym_id,
+                member_id=member.id,
+                membership_plan_id=verified_plan_id,
+                amount_cents=verified_amount_cents,
+                currency=plan.currency if plan else claim.currency,
+                method="historical_claim",
+                status="paid",
+                provider_reference=f"HIST-{claim.id.hex[:12].upper()}",
+                paid_at=join_dt,
+                extra_data=historical_extra,
+                created_by=actor.id,
+                updated_by=actor.id,
+            )
+            db.add(historical_payment)
 
         # Update claim
         claim.status = "approved"
@@ -521,6 +686,27 @@ def review_claim(
         claim.reviewed_at = _now()
         claim.updated_by = actor.id
 
+        if claim.member_id is not None:
+            pending_onboarding_payments = list(
+                db.scalars(
+                    select(Payment).where(
+                        Payment.gym_id == gym_id,
+                        Payment.member_id == claim.member_id,
+                        Payment.is_active.is_(True),
+                        Payment.method == "invitation_checkout",
+                        Payment.status == "pending",
+                    )
+                ).all()
+            )
+            for pmt in pending_onboarding_payments:
+                pmt.status = "failed"
+                pmt.updated_by = actor.id
+                pmt.extra_data = {
+                    **(pmt.extra_data or {}),
+                    "review_note": claim.rejection_reason,
+                    "reviewed_by": str(actor.id),
+                }
+
         db.add(
             AuditLog(
                 gym_id=gym_id,
@@ -566,7 +752,28 @@ def update_claim_clarification(
         )
 
     if payload.membership_plan_id is not None:
+        plan = db.scalar(
+            select(MembershipPlan).where(
+                MembershipPlan.id == payload.membership_plan_id,
+                MembershipPlan.gym_id == claim.gym_id,
+                MembershipPlan.is_active.is_(True),
+            )
+        )
+        if plan is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Selected membership plan is not valid for this gym.",
+            )
         claim.membership_plan_id = payload.membership_plan_id
+
+    next_join_date = payload.original_join_date if payload.original_join_date is not None else claim.original_join_date
+    next_expiry_date = payload.claimed_expiry_date if payload.claimed_expiry_date is not None else claim.claimed_expiry_date
+    if next_expiry_date < next_join_date:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Claimed expiry date cannot be earlier than original joining date.",
+        )
+
     if payload.original_join_date is not None:
         claim.original_join_date = payload.original_join_date
     if payload.claimed_expiry_date is not None:

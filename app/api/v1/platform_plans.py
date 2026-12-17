@@ -49,6 +49,19 @@ def create_platform_plan(
     plan = PlatformPlan(**payload.model_dump(), created_by=current_user.id, updated_by=current_user.id)
     db.add(plan)
     try:
+        db.flush()
+        db.add(
+            AuditLog(
+                gym_id=None,
+                actor_user_id=current_user.id,
+                action="platform_plan.created",
+                resource_type="platform_plan",
+                resource_id=plan.id,
+                extra_data={"slug": plan.slug, "name": plan.name},
+                created_by=current_user.id,
+                updated_by=current_user.id,
+            )
+        )
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -99,5 +112,17 @@ def delete_platform_plan(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Platform plan was not found.")
     plan.is_active = False
     plan.updated_by = current_user.id
+    db.add(
+        AuditLog(
+            gym_id=None,
+            actor_user_id=current_user.id,
+            action="platform_plan.deactivated",
+            resource_type="platform_plan",
+            resource_id=plan.id,
+            extra_data={"slug": plan.slug, "name": plan.name},
+            created_by=current_user.id,
+            updated_by=current_user.id,
+        )
+    )
     db.commit()
     return MessageResponse(message="Platform plan was removed from public pricing.")

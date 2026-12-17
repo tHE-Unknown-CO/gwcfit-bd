@@ -2,7 +2,7 @@ from datetime import date
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.schemas.common import EnterpriseRead
 from app.schemas.currency import normalize_currency_code
@@ -86,6 +86,94 @@ class WorkoutPlanRead(EnterpriseRead):
     sessions: list[dict]
 
 
+WeekdayName = Literal[
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+]
+
+
+class DefaultWorkoutExerciseRead(BaseModel):
+    slug: str
+    name: str
+    group: str
+    sets: int
+    reps: str
+    rest: str
+    equipment: str
+    focus: str
+
+
+class DefaultWorkoutTemplateRead(BaseModel):
+    key: str
+    title: str
+    category: str
+    goal: str
+    level: str
+    duration_minutes: int
+    trainer_notes: str
+    exercise_count: int
+    default_days: list[str] = Field(default_factory=list)
+    program_keys: list[str] = Field(default_factory=list)
+    exercises: list[DefaultWorkoutExerciseRead] = Field(default_factory=list)
+
+
+class DefaultWeeklyProgramRead(BaseModel):
+    program_key: str
+    name: str
+    subtitle: str
+    repeat_frequency_label: str
+    sessions_per_week: int
+    recommended_for: str
+    workout_types: list[str] = Field(default_factory=list)
+    schedule_by_day: dict[str, str | None] = Field(default_factory=dict)
+
+
+class DefaultWorkoutCatalogRead(BaseModel):
+    workouts: list[DefaultWorkoutTemplateRead] = Field(default_factory=list)
+    programs: list[DefaultWeeklyProgramRead] = Field(default_factory=list)
+    weekdays: list[str] = Field(default_factory=list)
+
+
+class DayWiseWorkoutAssignCreate(BaseModel):
+    member_id: UUID
+    trainer_id: UUID | None = None
+    workout_key: str = Field(min_length=2, max_length=40)
+    days: list[WeekdayName] = Field(default_factory=list, max_length=7)
+    specific_dates: list[date] = Field(default_factory=list, max_length=60)
+    title: str | None = Field(default=None, max_length=180)
+    level: str | None = Field(default=None, max_length=80)
+    starts_at: date | None = None
+    ends_at: date | None = None
+    notes: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def validate_schedule_targets(self) -> "DayWiseWorkoutAssignCreate":
+        if not self.days and not self.specific_dates:
+            raise ValueError("Provide at least one weekday in `days` or one calendar date in `specific_dates`.")
+        if self.starts_at is not None and self.ends_at is not None and self.ends_at < self.starts_at:
+            raise ValueError("ends_at must be on or after starts_at.")
+        return self
+
+
+class WeeklyProgramAssignCreate(BaseModel):
+    member_id: UUID
+    trainer_id: UUID | None = None
+    program_key: Literal["body_part_1x", "ppl_2x", "upper_lower_2x", "full_body_3x"]
+    starts_at: date | None = None
+    ends_at: date | None = None
+
+    @model_validator(mode="after")
+    def validate_date_range(self) -> "WeeklyProgramAssignCreate":
+        if self.starts_at is not None and self.ends_at is not None and self.ends_at < self.starts_at:
+            raise ValueError("ends_at must be on or after starts_at.")
+        return self
+
+
 class DietPlanCreate(BaseModel):
     member_id: UUID
     trainer_id: UUID | None = None
@@ -120,3 +208,20 @@ class DietPlanRead(EnterpriseRead):
     starts_at: date | None
     ends_at: date | None
     meals: list[dict]
+
+
+class GenerateWorkoutDietPlanCreate(BaseModel):
+    member_id: UUID
+    trainer_id: UUID | None = None
+    workout_key: str | None = Field(default=None, max_length=40)
+    target_date: date | None = None
+    starts_at: date | None = None
+    ends_at: date | None = None
+    title: str | None = Field(default=None, max_length=180)
+    calories_per_day: int | None = Field(default=None, gt=0, le=10000)
+
+    @model_validator(mode="after")
+    def validate_date_range(self) -> "GenerateWorkoutDietPlanCreate":
+        if self.starts_at is not None and self.ends_at is not None and self.ends_at < self.starts_at:
+            raise ValueError("ends_at must be on or after starts_at.")
+        return self

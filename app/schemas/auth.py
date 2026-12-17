@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
@@ -42,6 +43,14 @@ class AuthenticatedUser(BaseModel):
     phone: str | None = None
     is_email_verified: bool = False
     profile: dict = Field(default_factory=dict)
+    access_restricted: bool = False
+    restriction_reason: Literal[
+        "member_plan_expired",
+        "member_pending_approval",
+        "gym_plan_expired",
+        "gym_plan_unpaid",
+    ] | None = None
+    plan_expiry_date: str | None = None
 
 
 class AuthResponse(BaseModel):
@@ -109,6 +118,7 @@ class GymUserRegistrationRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=72)
+    auth_app: Literal["pulsefit-app", "pulsefit-super-admin"] = "pulsefit-app"
 
     @field_validator("password")
     @classmethod
@@ -117,7 +127,8 @@ class LoginRequest(BaseModel):
 
 
 class RefreshTokenRequest(BaseModel):
-    refresh_token: str
+    refresh_token: str | None = None
+    auth_app: Literal["pulsefit-app", "pulsefit-super-admin"] = "pulsefit-app"
 
     @model_validator(mode="before")
     @classmethod

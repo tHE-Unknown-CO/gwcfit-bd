@@ -6,6 +6,7 @@ from app.models.user import User
 OWNER_PERMISSIONS = {
     PermissionCode.CONFIGURE_GYM,
     PermissionCode.MANAGE_ATTENDANCE,
+    PermissionCode.SCAN_ATTENDANCE,
     PermissionCode.MANAGE_DIET_PLANS,
     PermissionCode.MANAGE_MEMBERS,
     PermissionCode.MANAGE_MEMBERSHIP_PLANS,
@@ -24,7 +25,6 @@ DEVELOPER_ADMIN_PERMISSIONS = set(PermissionCode)
 ROLE_PERMISSIONS: dict[RoleName, set[PermissionCode]] = {
     RoleName.SUPER_ADMIN: DEVELOPER_ADMIN_PERMISSIONS,
     RoleName.GYM_OWNER: OWNER_PERMISSIONS,
-    RoleName.SUB_ADMIN: {PermissionCode.VIEW_OWN_PROFILE},
     RoleName.TRAINER: {
         PermissionCode.MANAGE_ATTENDANCE,
         PermissionCode.MANAGE_WORKOUTS,
@@ -33,6 +33,7 @@ ROLE_PERMISSIONS: dict[RoleName, set[PermissionCode]] = {
     },
     RoleName.RECEPTIONIST: {
         PermissionCode.MANAGE_ATTENDANCE,
+        PermissionCode.SCAN_ATTENDANCE,
         PermissionCode.MANAGE_MEMBERS,
         PermissionCode.MANAGE_MEMBERSHIP_PLANS,
         PermissionCode.MANAGE_PAYMENTS,

@@ -40,6 +40,42 @@ def enqueue_gym_enquiry_notifications(db, inquiry):
                     "enquiry", "Invitations", resource_id=inquiry.id, important=True)
 
 
+def enqueue_support_ticket_notifications(db, gym, ticket_id: str, summary: str):
+    """Save alerts alongside a new gym support ticket."""
+    recipients = db.scalars(select(User.id).where(User.role == "super_admin", User.is_active.is_(True))).all()
+    for user_id in recipients:
+        _save_alert(
+            db,
+            user_id,
+            f"support-ticket:{gym.id}:{ticket_id}",
+            f"New support ticket ({ticket_id})",
+            f"{gym.name}: {summary}",
+            "support",
+            "Support",
+            gym_id=gym.id,
+            resource_id=ticket_id,
+            important=True,
+        )
+
+
+def enqueue_deletion_request_notifications(db, gym, reason: str):
+    """Save high-priority alerts alongside a gym account deletion request."""
+    recipients = db.scalars(select(User.id).where(User.role == "super_admin", User.is_active.is_(True))).all()
+    for user_id in recipients:
+        _save_alert(
+            db,
+            user_id,
+            f"deletion-request:{gym.id}",
+            "Gym deletion request pending review",
+            f"{gym.name} requested workspace deletion: {reason}",
+            "deletion",
+            "Support",
+            gym_id=gym.id,
+            resource_id=gym.id,
+            important=True,
+        )
+
+
 def subscription_alert(subscription, now):
     end = subscription.current_period_ends_at
     if end and end.tzinfo is None:
